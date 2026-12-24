@@ -235,11 +235,29 @@ def game_window():
 until("the game's window", game_window)
 
 
+def streams(when):
+    """Every playing stream and what it is connected to, for the log."""
+    dump = json.loads(subprocess.check_output(["pw-dump"]))
+    names = {o["id"]: o["info"]["props"].get("node.name") for o in dump if o["type"].endswith(":Node")}
+    for o in dump:
+        props = (o.get("info") or {}).get("props") or {}
+        if props.get("media.class") == "Stream/Output/Audio" and "OpenXLR" not in str(props.get("node.name")):
+            to = {names.get(l["info"]["input-node-id"]) for l in dump if l["type"].endswith(":Link") and l["info"]["output-node-id"] == o["id"]}
+            print(f"note  {when}: {props.get('node.name')} pid {props.get('application.process.id')} {o['info']['state']} serial {props.get('object.serial')} -> {to}")
+
+
+print(f"note  the game is process {game}")
+streams("before the first turn")
+
+
 @section("focused game", "focus")
 def _():
     heard(bystander, 0)
     before, loud = levels(), (tone(440), tone(1000))
+    streams("after listening")
+    print("note  OpenXLR says:", app("fakegame"))
     turn(-10)
+    streams("after the turn")
     after, quiet = levels(), (tone(440), tone(1000))
     turn(1); turn(-1)
     check_popup("the popup shows above the fullscreen game", "popup-over-fullscreen-game")
@@ -272,6 +290,7 @@ def _():
 def _():
     time.sleep(2.5)
     activate(game)
+    turn(1); turn(-1)  # choosing by hand starts at the channel used last
     before = levels()
     turn(1, e.KEY_MUTE)
     turn(1)

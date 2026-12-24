@@ -65,6 +65,8 @@ pub struct Controller {
     wheels: Vec<String>,
     screens: Vec<String>,
     focused: u32,
+    /// Focused process last reported as having no channel.
+    unmatched: u32,
     streams: Vec<Stream>,
     streams_read: Option<Instant>,
     peaks: HashMap<String, f32>,
@@ -102,6 +104,7 @@ impl Controller {
             wheels: Vec::new(),
             screens: Vec::new(),
             focused: 0,
+            unmatched: 0,
             streams: Vec::new(),
             streams_read: None,
             peaks: HashMap::new(),
@@ -241,8 +244,7 @@ impl Controller {
         let focused: HashSet<&str> = if self.settings.follow_focused_app {
             apps::focused(&self.streams, self.focused)
                 .into_iter()
-                .flat_map(|stream| &stream.sinks)
-                .filter_map(|sink| sink.strip_prefix(CHANNEL_SINK))
+                .flat_map(|stream| self.channels_of(stream))
                 .collect()
         } else {
             HashSet::new()
@@ -274,6 +276,16 @@ impl Controller {
             shown.push(channel);
         }
         (WheelView { foreground_process_id: self.focused, channels }, shown)
+    }
+
+    /// Where a stream plays. A paused or starting one is not connected to any
+    /// channel; OpenXLR still knows which one it belongs to.
+    fn channels_of<'a>(&'a self, stream: &'a Stream) -> Vec<&'a str> {
+        let playing: Vec<_> = stream.sinks.iter().filter_map(|sink| sink.strip_prefix(CHANNEL_SINK)).collect();
+        if !playing.is_empty() {
+            return playing;
+        }
+        apps::app_for(&self.state.streams, stream).map(|app| app.channel_id.as_str()).into_iter().collect()
     }
 
     fn focused_app(&self) -> Option<&App> {
@@ -320,6 +332,10 @@ impl Controller {
         self.wheel.select(selected.unwrap_or(0));
         let wanted = self.wheel.process(action, now, &settings, &view);
         let chosen = ids.get(self.wheel.selected()).cloned();
+        if self.settings.follow_focused_app && !view.channels.iter().any(|channel| channel.session_channel) && self.unmatched != self.focused {
+            self.unmatched = self.focused;
+            eprintln!("focus: process {} plays nothing the mixer knows: {:?}", self.focused, apps::focused(&self.streams, self.focused));
+        }
         self.selection = chosen.clone();
         self.target = chosen.map(Target::Channel);
         let mix = self.mix();
@@ -513,6 +529,15 @@ mod tests {
     async fn the_focused_game_wins_over_louder_music() {
         let (mut controller, mut sent) = controller();
         controller.focused = 4242;
+        controller.turn(WheelAction::CounterClockwise).await;
+        assert_eq!(sent.try_recv().unwrap(), mixer::set_level("game", "monitor", 0.48));
+    }
+
+    #[tokio::test]
+    async fn a_focused_game_that_is_paused_keeps_the_wheel() {
+        let (mut controller, mut sent) = controller();
+        controller.focused = 4242;
+        controller.streams[0].sinks.clear();
         controller.turn(WheelAction::CounterClockwise).await;
         assert_eq!(sent.try_recv().unwrap(), mixer::set_level("game", "monitor", 0.48));
     }
