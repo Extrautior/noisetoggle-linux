@@ -54,10 +54,10 @@ jobs:
         with: { name: package, path: artifacts }
       - name: Virtual input and graphics devices
         run: |
-          sudo apt-get update -q >/dev/null; sudo apt-get install -yq "linux-modules-extra-$(uname -r)" >/dev/null
           sudo modprobe uinput
           sudo modprobe vgem || true
-          sudo chmod 666 /dev/dri/* || true; ls -l /dev/uinput /dev/dri
+          sudo chmod 666 /dev/dri/* || true
+          ls -l /dev/uinput /dev/dri || true
       - run: $RUN desktop
       - if: always()
         run: sudo chown -R "$USER" artifacts
