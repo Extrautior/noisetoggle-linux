@@ -1,29 +1,53 @@
 name: test
 on: [push, workflow_dispatch]
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+env:
+  RUN: docker run --rm --privileged -v /dev:/dev -v ./:/src:ro -v ./cache:/cache -v ./artifacts:/artifacts cachyos/cachyos:latest bash /src/ci/container.sh
 jobs:
-  cachyos:
+  app:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         with:
           path: cache
-          key: openxlr-0.9.10-2
-      - name: Virtual input devices
-        run: |
-          sudo modprobe uinput || { sudo apt-get update -q; sudo apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe uinput; }
-          ls -l /dev/uinput
-      - name: Build and test on CachyOS
-        run: |
-          mkdir -p cache artifacts
-          docker run --rm --privileged -v /dev:/dev -v "$PWD:/src:ro" -v "$PWD/cache:/cache" -v "$PWD/artifacts:/artifacts" \
-            cachyos/cachyos:latest bash /src/ci/container.sh
-      - name: Keep cache readable
-        if: always()
+          key: cargo-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+      - run: mkdir -p cache artifacts && $RUN app
+      - if: always()
         run: sudo chown -R "$USER" cache artifacts
       - uses: actions/upload-artifact@v4
         if: always()
-        with:
-          name: results
-          path: artifacts
+        with: { name: app, path: artifacts }
+
+  openxlr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with: { path: cache, key: openxlr-0.9.10-2 }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: mkdir -p cache artifacts && $RUN openxlr && sudo chown -R "$USER" cache
+
+  desktop:
+    needs: [app, openxlr]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        with: { path: cache, key: openxlr-0.9.10-2, fail-on-cache-miss: true }
+      - uses: actions/download-artifact@v4
+        with: { name: app, path: artifacts }
+      - name: Virtual input devices
+        run: sudo modprobe uinput || { sudo apt-get update -q; sudo apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe uinput; }
+      - run: $RUN desktop
+      - if: always()
+        run: sudo chown -R "$USER" artifacts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: desktop, path: artifacts }
