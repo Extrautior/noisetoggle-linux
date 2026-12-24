@@ -11,6 +11,14 @@ user() {
   id tester &>/dev/null || useradd -m tester
   echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/tester
   chown -R tester "$@"
+  # CachyOS tunes builds for the processor they are built on. These packages
+  # run on others: the next test machine, and the computers of users.
+  cat > /home/tester/.makepkg.conf <<'CONF'
+CFLAGS="-march=x86-64 -mtune=generic -O2 -pipe -fno-plt"
+CXXFLAGS="$CFLAGS"
+RUSTFLAGS="-C target-cpu=x86-64"
+CONF
+  chown tester /home/tester/.makepkg.conf
 }
 case "$1" in
 lint)
@@ -36,6 +44,7 @@ package)
     # OpenXLR is needed to run the program, not to build it. The lint stage
     # runs the unit tests.
     PKGDEST=/artifacts makepkg -d --nocheck --noconfirm'
+  grep -q "target-cpu=x86-64\b" <(sudo -u tester bash -c "source /etc/makepkg.conf; for f in /etc/makepkg.conf.d/*.conf; do source \$f; done; source ~/.makepkg.conf; echo \$RUSTFLAGS")
   cd /tmp && tar -xf /artifacts/noisetoggle-0*.pkg.tar.zst usr/bin/noisetoggle
   sudo -u tester /tmp/usr/bin/noisetoggle --preview /artifacts/popup.png
   ;;
