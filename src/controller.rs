@@ -1,6 +1,6 @@
 //! Ties wheel, focus, mixer, popup and tray together.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,21 +9,20 @@ use std::time::Duration;
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
-use serde_json::Value;
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::apps::{self, Stream};
 use crate::hud::{self, HudCommand};
 use crate::hud::paint::HudModel;
-use crate::mixer::{self, App, Channel, MixerEvent, MixerState};
+use crate::link::Snapshot;
+use crate::mixer::{App, Channel, Command, MixerEvent, MixerState, UNMANAGED};
 use crate::settings::Settings;
 use crate::tray::{self, Tray, TrayAction, TrayModel};
 use crate::wheel::{self, WheelAction, WheelCommand, WheelSettings, WheelState, WheelView};
 
-/// Sink OpenXLR creates for a channel: this prefix and the channel id.
-const CHANNEL_SINK: &str = "OpenXLR_ch_";
 /// The mixer reports a level back a moment after it was set. Until then an
 /// older report must not pull the wheel back.
 const SETTLE: Duration = Duration::from_millis(600);
@@ -47,14 +46,14 @@ pub struct Inputs {
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
     Channel(String),
-    /// One app, by OpenXLR identity.
+    /// One app, by identity.
     App(String),
 }
 
 pub struct Controller {
     pub settings: Settings,
     pub settings_path: PathBuf,
-    pub commands: UnboundedSender<Value>,
+    pub commands: UnboundedSender<Command>,
     pub hud: Sender<HudCommand>,
     /// Where the popup reports the screens.
     screens_found: UnboundedSender<Vec<String>>,
@@ -76,12 +75,14 @@ pub struct Controller {
     reading: bool,
     streams_tx: UnboundedSender<Option<Vec<Stream>>>,
     streams_rx: UnboundedReceiver<Option<Vec<Stream>>>,
-    peaks: HashMap<String, f32>,
-    last_active: HashMap<String, Instant>,
+    /// Channel of the last focused app that plays. The wheel falls back to it.
+    last_focused: Option<String>,
+    /// What the window shows.
+    window: watch::Sender<Snapshot>,
     wheel: WheelState,
     selection: Option<String>,
     target: Option<Target>,
-    recent: Vec<(Target, String, f64, Instant)>,
+    recent: Vec<(Target, f64, Instant)>,
     hide_at: Option<Instant>,
     started: Instant,
     shown: TrayModel,
@@ -91,9 +92,10 @@ impl Controller {
     pub fn new(
         settings: Settings,
         settings_path: PathBuf,
-        commands: UnboundedSender<Value>,
+        commands: UnboundedSender<Command>,
         screens_found: UnboundedSender<Vec<String>>,
         capture: Arc<AtomicBool>,
+        window: watch::Sender<Snapshot>,
     ) -> Self {
         let (streams_tx, streams_rx) = unbounded_channel();
         Self {
@@ -108,7 +110,7 @@ impl Controller {
             capture,
             state: MixerState::default(),
             online: false,
-            status: "Connecting to OpenXLR…".into(),
+            status: "Starting…".into(),
             wheels: Vec::new(),
             screens: Vec::new(),
             focused: 0,
@@ -118,8 +120,8 @@ impl Controller {
             reading: false,
             streams_tx,
             streams_rx,
-            peaks: HashMap::new(),
-            last_active: HashMap::new(),
+            last_focused: None,
+            window,
             selection: None,
             target: None,
             recent: Vec::new(),
@@ -177,39 +179,17 @@ impl Controller {
     fn mixer_event(&mut self, event: MixerEvent) {
         match event {
             MixerEvent::State(state) => {
-                if !self.online {
-                    eprintln!("mixer: connected to OpenXLR");
-                }
                 self.online = true;
-                self.status = "Connected to OpenXLR".into();
-                let before = std::mem::replace(&mut self.state, state);
-                // OpenXLR leaves out the volume of an app that is quiet.
-                for app in self.state.streams.iter_mut().filter(|app| app.live_volume.is_none()) {
-                    app.live_volume =
-                        before.streams.iter().find(|old| old.identity == app.identity).and_then(|old| old.live_volume);
-                }
+                self.status = "Ready".into();
+                self.state = state;
                 let now = Instant::now();
-                self.recent.retain(|(_, _, _, at)| now - *at < SETTLE);
-                for (target, mix, value, _) in &self.recent {
-                    store(&mut self.state, target, mix, *value);
+                self.recent.retain(|(_, _, at)| now - *at < SETTLE);
+                for (target, value, _) in &self.recent {
+                    store(&mut self.state, target, *value);
                 }
                 self.capture.store(true, Ordering::Relaxed);
+                self.remember_focus();
                 self.render("");
-            }
-            MixerEvent::Meters(peaks) => {
-                let now = Instant::now();
-                for (id, peak) in &peaks {
-                    if *peak >= self.settings.activity_threshold {
-                        self.last_active.insert(id.clone(), now);
-                    }
-                }
-                self.peaks = peaks;
-                self.render("");
-            }
-            MixerEvent::Refused(reason) => {
-                eprintln!("mixer: {reason}");
-                self.recent.clear();
-                self.render(&reason);
             }
             MixerEvent::Offline(reason) => {
                 if self.online || self.status != reason {
@@ -218,8 +198,6 @@ impl Controller {
                 self.online = false;
                 self.status = reason;
                 self.capture.store(false, Ordering::Relaxed);
-                self.peaks.clear();
-                self.last_active.clear();
             }
         }
     }
@@ -253,6 +231,16 @@ impl Controller {
         self.streams_read = Some(Instant::now());
         if let Some(streams) = streams {
             self.streams = streams;
+            self.remember_focus();
+        }
+    }
+
+    fn remember_focus(&mut self) {
+        let channel = apps::focused(&self.streams, self.focused)
+            .into_iter()
+            .find_map(|stream| self.channel_of(stream).map(str::to_owned));
+        if channel.is_some() {
+            self.last_focused = channel;
         }
     }
 
@@ -264,7 +252,7 @@ impl Controller {
         }
         self.read_streams();
         let known = self.streams_read.is_some()
-            && apps::focused(&self.streams, self.focused).into_iter().any(|stream| !self.channels_of(stream).is_empty());
+            && apps::focused(&self.streams, self.focused).into_iter().any(|stream| self.channel_of(stream).is_some());
         if known {
             return;
         }
@@ -273,14 +261,6 @@ impl Controller {
             // Not again for every click of the same turn.
             _ => self.streams_read = Some(Instant::now()),
         }
-    }
-
-    fn mix(&self) -> String {
-        let known = |id: &str| self.state.mixes.iter().any(|mix| mix.id == id);
-        if known(&self.settings.mix) {
-            return self.settings.mix.clone();
-        }
-        self.state.default_monitor_mix.clone().unwrap_or_else(|| "monitor".into())
     }
 
     fn wheel_settings(&self) -> WheelSettings {
@@ -293,13 +273,10 @@ impl Controller {
 
     /// The channels the wheel can choose from now.
     fn view(&self) -> (WheelView, Vec<&Channel>) {
-        let now = Instant::now();
-        let hold = Duration::from_millis(self.settings.active_hold_ms);
-        let mix = self.mix();
         let focused: HashSet<&str> = if self.settings.follow_focused_app {
             apps::focused(&self.streams, self.focused)
                 .into_iter()
-                .flat_map(|stream| self.channels_of(stream))
+                .filter_map(|stream| self.channel_of(stream))
                 .collect()
         } else {
             HashSet::new()
@@ -307,12 +284,12 @@ impl Controller {
         let keep = self.wheel.retains_inactive_selection(&self.wheel_settings());
         let mut shown = Vec::new();
         let mut channels = Vec::new();
-        for channel in self.state.channels.iter().filter(|channel| !channel.hardware && !channel.microphone) {
+        for channel in &self.state.channels {
             let session_channel = focused.contains(channel.id.as_str());
             // A quiet moment in the focused game must not hand the wheel to
             // the music, so its channel always counts as playing.
             let active = session_channel
-                || self.last_active.get(&channel.id).is_some_and(|at| now - *at <= hold);
+                || self.state.streams.iter().any(|app| app.active && app.channel_id == channel.id);
             let selected = self.selection.as_ref() == Some(&channel.id);
             if self.settings.only_active_channels && !active && !(keep && selected) {
                 continue;
@@ -321,32 +298,27 @@ impl Controller {
                 id: shown.len() as u64,
                 active,
                 session_channel,
-                peak: Decimal::from_f32(self.peaks.get(&channel.id).copied().unwrap_or(0.0)).unwrap_or_default(),
-                mix: channel
-                    .levels
-                    .get(&mix)
-                    .and_then(|level| Decimal::from_f64(*level))
-                    .map(|level| wheel::Mix { id: 0, level }),
+                // Without a match the wheel takes the highest: the channel
+                // of the app used last.
+                peak: Decimal::from(u8::from(self.last_focused.as_ref() == Some(&channel.id))),
+                mix: Decimal::from_f64(channel.volume).map(|level| wheel::Mix { id: 0, level }),
             });
             shown.push(channel);
         }
         (WheelView { foreground_process_id: self.focused, channels }, shown)
     }
 
-    /// Where a stream plays. A paused or starting one is not connected to any
-    /// channel; OpenXLR still knows which one it belongs to.
-    fn channels_of<'a>(&'a self, stream: &'a Stream) -> Vec<&'a str> {
-        let playing: Vec<_> = stream.sinks.iter().filter_map(|sink| sink.strip_prefix(CHANNEL_SINK)).collect();
-        if !playing.is_empty() {
-            return playing;
-        }
-        apps::app_for(&self.state.streams, stream).map(|app| app.channel_id.as_str()).into_iter().collect()
+    /// The channel a stream belongs to. None for one that is left alone.
+    fn channel_of<'a>(&'a self, stream: &Stream) -> Option<&'a str> {
+        let id = apps::app_for(&self.state.streams, stream)?.channel_id.as_str();
+        self.state.channels.iter().any(|channel| channel.id == id).then_some(id)
     }
 
     fn focused_app(&self) -> Option<&App> {
         apps::focused(&self.streams, self.focused)
             .into_iter()
-            .find_map(|stream| apps::app_for(&self.state.streams, stream))
+            .filter_map(|stream| apps::app_for(&self.state.streams, stream))
+            .find(|app| app.channel_id != UNMANAGED)
     }
 
     async fn turn(&mut self, action: WheelAction) {
@@ -368,49 +340,48 @@ impl Controller {
         {
             let step = f64::from(self.settings.step_percent) / 100.0;
             let step = if action == WheelAction::Clockwise { step } else { -step };
-            // Guessing could make it jump, and its channel must stay as it is.
-            let Some(current) = app.live_volume else {
-                let status = format!("{} has not played yet", app.label);
-                self.target = None;
-                self.render(&status);
-                return;
-            };
-            // An app that OpenXLR boosted above 100% may come down from there.
+            let current = app.volume;
+            // An app that was boosted above 100% may come down from there.
             let level = (current + step).clamp(0.0, current.max(1.0));
             let identity = app.identity.clone();
-            let _ = self.commands.send(mixer::set_app_volume(&identity, level));
-            self.changed(Target::App(identity), String::new(), level);
+            let _ = self.commands.send(Command::SetAppVolume { identity: identity.clone(), value: level });
+            self.changed(Target::App(identity), level);
             self.render("");
             return;
         }
 
         let (view, channels) = self.view();
         let ids: Vec<String> = channels.iter().map(|channel| channel.id.clone()).collect();
+        let channels_muted: Vec<String> =
+            channels.iter().filter(|channel| channel.muted).map(|channel| channel.id.clone()).collect();
         let selected = ids.iter().position(|id| Some(id) == self.selection.as_ref());
         self.wheel.select(selected.unwrap_or(0));
         let wanted = self.wheel.process(action, now, &settings, &view);
         let chosen = ids.get(self.wheel.selected()).cloned();
         if self.settings.follow_focused_app && !view.channels.iter().any(|channel| channel.session_channel) && self.unmatched != self.focused {
             self.unmatched = self.focused;
-            eprintln!("focus: process {} plays nothing the mixer knows: {:?}", self.focused, apps::focused(&self.streams, self.focused));
+            eprintln!("focus: process {} plays nothing: {:?}", self.focused, apps::focused(&self.streams, self.focused));
         }
         self.selection = chosen.clone();
         self.target = chosen.map(Target::Channel);
-        let mix = self.mix();
         for command in wanted {
             if let WheelCommand::SetVolume { channel, level, .. } = command {
                 let (id, level) = (&ids[channel as usize], level.to_f64().unwrap_or(0.0));
-                let _ = self.commands.send(mixer::set_level(id, &mix, level));
-                self.changed(Target::Channel(id.clone()), mix.clone(), level);
+                let _ = self.commands.send(Command::SetLevel { channel: id.clone(), value: level });
+                // Turning a muted channel would seem to do nothing.
+                if channels_muted.contains(id) {
+                    let _ = self.commands.send(Command::SetMuted { channel: id.clone(), muted: false });
+                }
+                self.changed(Target::Channel(id.clone()), level);
             }
         }
         self.render("");
     }
 
-    fn changed(&mut self, target: Target, mix: String, level: f64) {
-        store(&mut self.state, &target, &mix, level);
-        self.recent.retain(|(old, old_mix, _, _)| *old != target || *old_mix != mix);
-        self.recent.push((target.clone(), mix, level, Instant::now()));
+    fn changed(&mut self, target: Target, level: f64) {
+        store(&mut self.state, &target, level);
+        self.recent.retain(|(old, _, _)| *old != target);
+        self.recent.push((target.clone(), level, Instant::now()));
         self.target = Some(target);
     }
 
@@ -445,8 +416,7 @@ impl Controller {
                     title: app.label.clone(),
                     icon: self.channel_name(&app.channel_id).to_owned(),
                     detail: format!("Only this app · {}", self.channel_name(&app.channel_id)),
-                    volume: app.live_volume.unwrap_or(0.0),
-                    peak: self.peaks.get(&app.channel_id).copied().unwrap_or(0.0),
+                    volume: app.volume,
                     adjusting: true,
                     ..Default::default()
                 },
@@ -458,15 +428,18 @@ impl Controller {
         let Some(position) = position else {
             return message(if channels.is_empty() { "Nothing is playing" } else { "Listening…" });
         };
-        let (channel, mix) = (channels[position], self.mix());
-        let mix_name = self.state.mixes.iter().find(|item| item.id == mix).map_or(mix.as_str(), |item| &item.name);
+        let channel = channels[position];
+        let apps: Vec<&str> = self.state.streams.iter()
+            .filter(|app| app.running() && app.channel_id == channel.id)
+            .map(|app| app.label.as_str())
+            .collect();
         HudModel {
             title: channel.name.clone(),
             icon: channel.name.clone(),
-            detail: format!("{mix_name} · {} of {}", position + 1, channels.len()),
-            volume: channel.levels.get(&mix).copied().unwrap_or(0.0),
-            muted: channel.muted_in.contains(&mix),
-            peak: self.peaks.get(&channel.id).copied().unwrap_or(0.0),
+            detail: if apps.is_empty() { "No app is playing".into() } else { apps.join(", ") },
+            volume: channel.volume,
+            muted: channel.muted,
+            peak: 0.0,
             adjusting: self.wheel.adjusting(),
             selected: position,
             count: channels.len(),
@@ -480,9 +453,10 @@ impl Controller {
 
     fn tray_action(&mut self, action: TrayAction) {
         match action {
-            TrayAction::Assign { identity, channel } => {
-                let _ = self.commands.send(mixer::assign_app(&identity, &channel));
-                self.streams_read = None;
+            TrayAction::Mixer(command) => {
+                // The window's own change must win over a turn just before it.
+                self.recent.clear();
+                let _ = self.commands.send(command);
             }
             TrayAction::Settings(settings) => {
                 if settings.follow_focused_app != self.settings.follow_focused_app {
@@ -493,11 +467,7 @@ impl Controller {
                     eprintln!("settings: {error:#}");
                 }
             }
-            TrayAction::OpenMixer => {
-                if let Err(error) = tokio::process::Command::new("openxlr").spawn() {
-                    eprintln!("cannot open OpenXLR: {error}");
-                }
-            }
+            TrayAction::OpenWindow => open_window(),
             TrayAction::Quit => {}
         }
     }
@@ -514,18 +484,24 @@ impl Controller {
             },
             online: self.online,
             settings: self.settings.clone(),
-            mix: self.mix(),
-            mixes: self.state.mixes.iter().map(|mix| (mix.id.clone(), mix.name.clone())).collect(),
-            channels: self
-                .state
-                .channels
-                .iter()
-                .filter(|channel| channel.takes_apps())
-                .map(|channel| (channel.id.clone(), channel.name.clone()))
-                .collect(),
+            channels: self.state.channels.iter().map(|channel| (channel.id.clone(), channel.name.clone())).collect(),
             apps: tray::running_apps(&self.state.streams),
             screens: self.screens.clone(),
         };
+        let snapshot = Snapshot {
+            state: self.state.clone(),
+            settings: model.settings.clone(),
+            status: model.status.clone(),
+            wheel: model.wheel.clone(),
+            online: model.online,
+        };
+        self.window.send_if_modified(|old| {
+            let new = *old != snapshot;
+            if new {
+                *old = snapshot;
+            }
+            new
+        });
         if model != self.shown {
             self.shown = model.clone();
             if let Some(tray) = &self.tray {
@@ -535,16 +511,28 @@ impl Controller {
     }
 }
 
-fn store(state: &mut MixerState, target: &Target, mix: &str, level: f64) {
+/// A program of its own, so that nothing in it can hold up the wheel.
+pub fn open_window() {
+    let started = std::env::current_exe()
+        .and_then(|program| tokio::process::Command::new(program).arg("--window").spawn());
+    match started {
+        Ok(mut window) => {
+            tokio::spawn(async move { window.wait().await });
+        }
+        Err(error) => eprintln!("cannot open the window: {error}"),
+    }
+}
+
+fn store(state: &mut MixerState, target: &Target, level: f64) {
     match target {
         Target::Channel(id) => {
             if let Some(channel) = state.channels.iter_mut().find(|channel| channel.id == *id) {
-                channel.levels.insert(mix.to_owned(), level);
+                channel.volume = level;
             }
         }
         Target::App(identity) => {
             if let Some(app) = state.streams.iter_mut().find(|app| app.identity == *identity) {
-                app.live_volume = Some(level);
+                app.volume = level;
             }
         }
     }
@@ -554,56 +542,65 @@ fn store(state: &mut MixerState, target: &Target, mix: &str, level: f64) {
 mod tests {
     use super::*;
 
-    fn controller() -> (Controller, UnboundedReceiver<Value>) {
+    fn controller() -> (Controller, UnboundedReceiver<Command>) {
         let (commands, sent) = unbounded_channel();
         let (screens, _) = unbounded_channel();
         let settings = Settings { show_hud: false, ..Default::default() };
+        let window = watch::channel(Snapshot::default()).0;
         let mut controller =
-            Controller::new(settings, PathBuf::new(), commands, screens, Arc::default());
-        let channel = |id: &str, level| Channel {
-            id: id.into(),
-            name: id.into(),
-            levels: HashMap::from([("monitor".to_owned(), level)]),
-            ..Default::default()
+            Controller::new(settings, PathBuf::new(), commands, screens, Arc::default(), window);
+        let channel = |id: &str, volume| Channel { id: id.into(), name: id.into(), volume, muted: false };
+        let app = |id: &str, channel: &str, serial| App {
+            identity: id.into(), channel_id: channel.into(), serials: vec![serial], active: true, ..Default::default()
         };
         controller.mixer_event(MixerEvent::State(MixerState {
             channels: vec![channel("game", 0.5), channel("music", 0.8)],
-            streams: vec![App {
-                identity: "game.x86".into(), channel_id: "game".into(), serial: 9,
-                active: true, live_volume: Some(1.0), ..Default::default()
-            }],
-            default_monitor_mix: Some("monitor".into()),
-            ..Default::default()
+            streams: vec![app("game", "game", 9), app("spotify", "music", 10)],
         }));
-        controller.streams = vec![Stream { pid: 4242, serial: 9, sinks: vec!["OpenXLR_ch_game".into()], ..Default::default() }];
+        controller.streams = vec![Stream { pid: 4242, serial: 9, ..Default::default() }];
         controller.streams_read = Some(Instant::now());
-        // Music is loud, the game is silent.
-        controller.mixer_event(MixerEvent::Meters(HashMap::from([("music".to_owned(), 0.9)])));
         (controller, sent)
     }
 
+    fn set(channel: &str, value: f64) -> Command {
+        Command::SetLevel { channel: channel.into(), value }
+    }
+
     #[tokio::test]
-    async fn the_focused_game_wins_over_louder_music() {
+    async fn the_focused_game_gets_the_wheel() {
         let (mut controller, mut sent) = controller();
+        controller.last_focused = Some("music".into());
         controller.focused = 4242;
         controller.turn(WheelAction::CounterClockwise).await;
-        assert_eq!(sent.try_recv().unwrap(), mixer::set_level("game", "monitor", 0.48));
+        assert_eq!(sent.try_recv().unwrap(), set("game", 0.48));
+        assert!(sent.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn a_focused_game_that_is_paused_keeps_the_wheel() {
         let (mut controller, mut sent) = controller();
         controller.focused = 4242;
-        controller.streams[0].sinks.clear();
+        controller.state.streams[0].active = false;
         controller.turn(WheelAction::CounterClockwise).await;
-        assert_eq!(sent.try_recv().unwrap(), mixer::set_level("game", "monitor", 0.48));
+        assert_eq!(sent.try_recv().unwrap(), set("game", 0.48));
     }
 
     #[tokio::test]
-    async fn without_a_match_the_loudest_channel_is_used() {
+    async fn without_a_match_the_app_used_last_is_changed() {
         let (mut controller, mut sent) = controller();
+        controller.last_focused = Some("music".into());
         controller.turn(WheelAction::Clockwise).await;
-        assert_eq!(sent.try_recv().unwrap(), mixer::set_level("music", "monitor", 0.82));
+        assert_eq!(sent.try_recv().unwrap(), set("music", 0.82));
+    }
+
+    #[tokio::test]
+    async fn turning_a_muted_channel_unmutes_it() {
+        let (mut controller, mut sent) = controller();
+        controller.focused = 4242;
+        controller.state.channels[0].muted = true;
+        controller.turn(WheelAction::Clockwise).await;
+        assert_eq!(sent.try_recv().unwrap(), set("game", 0.52));
+        assert_eq!(sent.try_recv().unwrap(), Command::SetMuted { channel: "game".into(), muted: false });
     }
 
     #[tokio::test]
@@ -612,25 +609,21 @@ mod tests {
         controller.settings.focused_app_only = true;
         controller.focused = 4242;
         controller.turn(WheelAction::CounterClockwise).await;
-        assert_eq!(sent.try_recv().unwrap(), mixer::set_app_volume("game.x86", 0.98));
+        assert_eq!(sent.try_recv().unwrap(), Command::SetAppVolume { identity: "game".into(), value: 0.98 });
         assert!(sent.try_recv().is_err());
     }
 
     #[tokio::test]
-    async fn app_only_mode_never_moves_the_channel_of_a_quiet_app() {
+    async fn an_app_left_alone_never_gets_the_wheel() {
         let (mut controller, mut sent) = controller();
-        controller.settings.focused_app_only = true;
+        controller.state.streams[0].channel_id = UNMANAGED.into();
+        controller.last_focused = Some("music".into());
         controller.focused = 4242;
-        // Left out after it was known: the known volume still counts.
-        let mut quiet = controller.state.clone();
-        quiet.streams[0].live_volume = None;
-        controller.mixer_event(MixerEvent::State(quiet));
-        controller.turn(WheelAction::CounterClockwise).await;
-        assert_eq!(sent.try_recv().unwrap(), mixer::set_app_volume("game.x86", 0.98));
-        // Never known: nothing moves.
-        controller.state.streams[0].live_volume = None;
-        controller.turn(WheelAction::CounterClockwise).await;
-        assert!(sent.try_recv().is_err());
+        for app_only in [false, true] {
+            controller.settings.focused_app_only = app_only;
+            controller.turn(WheelAction::Clockwise).await;
+            assert!(matches!(sent.try_recv().unwrap(), Command::SetLevel { channel, .. } if channel == "music"));
+        }
     }
 
     #[tokio::test]
@@ -645,7 +638,7 @@ mod tests {
             controller.turn(WheelAction::CounterClockwise).await;
         }
         assert!(started.elapsed() < Duration::from_millis(200));
-        assert_eq!(sent.try_recv().unwrap(), mixer::set_level("game", "monitor", 0.48));
+        assert_eq!(sent.try_recv().unwrap(), set("game", 0.48));
         // An unknown app is waited for once, not at every click.
         controller.focused = 1;
         controller.streams_read = None;
@@ -663,6 +656,6 @@ mod tests {
         let stale = controller.state.clone();
         controller.turn(WheelAction::CounterClockwise).await;
         controller.mixer_event(MixerEvent::State(stale));
-        assert_eq!(controller.state.channels[0].levels["monitor"], 0.48);
+        assert_eq!(controller.state.channels[0].volume, 0.48);
     }
 }

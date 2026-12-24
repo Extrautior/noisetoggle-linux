@@ -1,14 +1,15 @@
 [package]
 name = "noisetoggle"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Volume wheel for OpenXLR mixer channels that follows the focused app"
+description = "Volume wheel and app channels for PipeWire and EasyEffects"
 repository = "https://github.com/Extrautior/noisetoggle-linux"
 
 [dependencies]
 anyhow = "1"
 cosmic-text = "0.12"
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 evdev = { version = "0.13", features = ["tokio"] }
 futures-util = "0.3"
 ksni = { version = "0.3", default-features = false, features = ["tokio"] }
@@ -17,8 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
 tiny-skia = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time"] }
-tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
 toml = "0.8"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 

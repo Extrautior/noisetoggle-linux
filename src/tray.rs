@@ -3,17 +3,15 @@
 use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::mixer::App;
+use crate::mixer::{App, Command, UNMANAGED};
 use crate::settings::Settings;
 
-/// OpenXLR's name for "do not manage this app".
-const UNMANAGED: &str = "ignore";
 const STEPS: [u32; 5] = [1, 2, 3, 5, 10];
 
 pub enum TrayAction {
-    Assign { identity: String, channel: String },
+    Mixer(Command),
     Settings(Box<Settings>),
-    OpenMixer,
+    OpenWindow,
     Quit,
 }
 
@@ -30,8 +28,6 @@ pub struct TrayModel {
     pub wheel: String,
     pub online: bool,
     pub settings: Settings,
-    pub mix: String,
-    pub mixes: Vec<(String, String)>,
     pub channels: Vec<(String, String)>,
     pub apps: Vec<AppEntry>,
     pub screens: Vec<String>,
@@ -45,7 +41,7 @@ pub struct Tray {
 pub fn running_apps(apps: &[App]) -> Vec<AppEntry> {
     let mut entries: Vec<AppEntry> = apps
         .iter()
-        .filter(|app| (app.active || app.running) && !app.identity.is_empty())
+        .filter(|app| app.running())
         .map(|app| AppEntry {
             label: if app.label.is_empty() { app.identity.clone() } else { app.label.clone() },
             identity: app.identity.clone(),
@@ -121,14 +117,18 @@ impl Tray {
         let identity = app.identity.clone();
         Self::choice(&format!("{}  →  {place}", app.label), names, selected, move |tray, index| {
             if let Some(channel) = ids.get(index) {
-                let _ = tray.actions.send(TrayAction::Assign { identity: identity.clone(), channel: channel.clone() });
+                let _ = tray.actions.send(TrayAction::Mixer(Command::Assign { identity: identity.clone(), channel: channel.clone() }));
             }
         })
     }
 }
 
 impl ksni::Tray for Tray {
-    const MENU_ON_ACTIVATE: bool = true;
+    const MENU_ON_ACTIVATE: bool = false;
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.actions.send(TrayAction::OpenWindow);
+    }
 
     fn id(&self) -> String {
         "noisetoggle".into()
@@ -152,7 +152,14 @@ impl ksni::Tray for Tray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let settings = &self.model.settings;
-        let mut menu = vec![note(&self.model.status), note(&self.model.wheel), MenuItem::Separator];
+        let open = StandardItem {
+            label: "Channels and apps…".into(),
+            activate: Box::new(|tray: &mut Self| {
+                let _ = tray.actions.send(TrayAction::OpenWindow);
+            }),
+            ..Default::default()
+        };
+        let mut menu = vec![open.into(), MenuItem::Separator, note(&self.model.status), note(&self.model.wheel), MenuItem::Separator];
 
         menu.push(note("Running apps"));
         if self.model.online {
@@ -179,11 +186,6 @@ impl ksni::Tray for Tray {
             STEPS.iter().position(|step| *step == settings.step_percent),
             |tray, index| tray.change(|settings| settings.step_percent = STEPS[index]),
         ));
-        let (ids, names): (Vec<_>, Vec<_>) = self.model.mixes.iter().cloned().unzip();
-        let selected = ids.iter().position(|id| *id == self.model.mix);
-        menu.push(Self::choice("Mix", names, selected, move |tray, index| {
-            tray.change(|settings| settings.mix = ids[index].clone());
-        }));
         let mut screens = vec![String::new()];
         screens.extend(self.model.screens.iter().cloned());
         let names = screens.iter().map(|name| if name.is_empty() { "Screen in use".into() } else { name.clone() });
@@ -193,21 +195,16 @@ impl ksni::Tray for Tray {
         }));
 
         menu.push(MenuItem::Separator);
-        for (text, action) in [
-            ("Open OpenXLR mixer", (|| TrayAction::OpenMixer) as fn() -> TrayAction),
-            ("Quit", || TrayAction::Quit),
-        ] {
-            menu.push(
-                StandardItem {
-                    label: text.into(),
-                    activate: Box::new(move |tray: &mut Self| {
-                        let _ = tray.actions.send(action());
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
+        menu.push(
+            StandardItem {
+                label: "Quit".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.actions.send(TrayAction::Quit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         menu
     }
 }

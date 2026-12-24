@@ -143,19 +143,85 @@ fn flatpak_id(pid: u32) -> Option<String> {
     info.lines().find_map(|line| line.strip_prefix("name=").map(str::to_owned))
 }
 
-/// OpenXLR's entry for a stream. It keeps one per app, under the program's
-/// name or, for Windows games, a key of lowercase letters and digits.
+/// Programs that play for others: the name says more than the binary.
+const HOSTS: [&str; 9] = ["wine", "python", "java", "electron", "node", "mono", "dotnet", "gjs", "bwrap"];
+const VOICE: [&str; 11] = [
+    "discord", "vesktop", "legcord", "webcord", "teamspeak", "mumble", "element", "zoom", "teams", "skype", "signal",
+];
+const MUSIC: [&str; 14] = [
+    "spotify", "tidal", "deezer", "strawberry", "elisa", "rhythmbox", "audacious", "cider", "feishin", "amberol",
+    "lollypop", "clementine", "youtubemusic", "plexamp",
+];
+const BROWSERS: [&str; 12] = [
+    "firefox", "chrome", "chromium", "brave", "vivaldi", "opera", "librewolf", "zen", "msedge", "floorp",
+    "falkon", "waterfox",
+];
+
+fn windows_program(name: &str) -> bool {
+    name.to_lowercase().ends_with(".exe")
+}
+
+fn key(name: &str) -> String {
+    let name = name.to_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    name.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The better of the two names a stream has.
+fn best<'a>(binary: &'a str, name: &'a str) -> &'a str {
+    let host = HOSTS.iter().any(|host| binary.to_lowercase().starts_with(host));
+    if binary.is_empty() || (!name.is_empty() && (host || windows_program(name))) { name } else { binary }
+}
+
+/// Lowercase letters and digits that stand for an app, the same every time.
+pub fn identity(binary: &str, name: &str) -> String {
+    key(best(binary, name))
+}
+
+/// What to call an app on screen.
+pub fn label(binary: &str, name: &str) -> String {
+    let best = best(binary, name);
+    if key(best) == "libcanberra" {
+        return "Desktop sounds".into();
+    }
+    // Browser-based apps such as Discord all call themselves Chromium.
+    let vague = name.is_empty() || (name.starts_with("Chromium") && !key(binary).starts_with("chrom"));
+    let text = if vague { best } else { name };
+    let text = if windows_program(text) { &text[..text.len() - 4] } else { text };
+    let mut letters = text.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+}
+
+/// The channel an app starts in.
+pub fn category(identity: &str, binary: &str, name: &str, pid: Option<u32>) -> &'static str {
+    let is = |list: &[&str]| list.iter().any(|known| identity.starts_with(known));
+    if is(&VOICE) {
+        "voicechat"
+    } else if is(&MUSIC) {
+        "music"
+    } else if is(&BROWSERS) {
+        "browser"
+    } else if windows_program(name) || windows_program(binary) || binary.starts_with("wine") || pid.is_some_and(steam_game) {
+        "game"
+    } else {
+        "system"
+    }
+}
+
+/// Steam tells every game it starts which one it is.
+fn steam_game(pid: u32) -> bool {
+    let environment = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    environment
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.strip_prefix(b"SteamAppId="))
+        .any(|id| !id.is_empty() && id != b"0")
+}
+
+/// The mixer's entry for a stream.
 pub fn app_for<'a>(apps: &'a [App], stream: &Stream) -> Option<&'a App> {
-    let key = |name: &str| -> String {
-        let name = name.to_lowercase();
-        let name = name.strip_suffix(".exe").unwrap_or(&name);
-        name.chars().filter(|c| c.is_alphanumeric()).collect()
-    };
-    let live = || apps.iter().filter(|app| app.active);
-    live().find(|app| app.serial == stream.serial).or_else(|| {
-        [&stream.binary, &stream.name].into_iter().map(|name| key(name)).find_map(|wanted| {
-            live().find(|app| !wanted.is_empty() && key(&app.identity) == wanted)
-        })
+    apps.iter().find(|app| app.serials.contains(&stream.serial)).or_else(|| {
+        let identity = identity(&stream.binary, &stream.name);
+        apps.iter().find(|app| app.running() && app.identity == identity)
     })
 }
 
@@ -213,8 +279,21 @@ mod tests {
     }
 
     #[test]
-    fn windows_games_match_openxlr_keys() {
-        let app = App { identity: "halflife2".into(), serial: 1, active: true, ..Default::default() };
+    fn apps_are_named_and_sorted_into_channels() {
+        let sorted = |binary, name| {
+            let id = identity(binary, name);
+            (label(binary, name), category(&id, binary, name, None))
+        };
+        assert_eq!(sorted("wine64-preloader", "Half-Life 2.exe"), ("Half-Life 2".into(), "game"));
+        assert_eq!(sorted("Discord", "Chromium"), ("Discord".into(), "voicechat"));
+        assert_eq!(sorted("chromium", "Chromium"), ("Chromium".into(), "browser"));
+        assert_eq!(sorted("spotify", "Spotify"), ("Spotify".into(), "music"));
+        assert_eq!(sorted("", "mpv"), ("Mpv".into(), "system"));
+    }
+
+    #[test]
+    fn streams_find_their_app() {
+        let app = App { identity: "halflife2".into(), serials: vec![1], ..Default::default() };
         let stream = Stream { binary: "Half-Life 2.exe".into(), serial: 2, ..Default::default() };
         assert!(app_for(std::slice::from_ref(&app), &stream).is_some());
         assert!(app_for(&[app], &Stream::default()).is_none());

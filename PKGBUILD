@@ -1,11 +1,13 @@
 pkgname=noisetoggle
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Volume wheel for OpenXLR mixer channels that follows the focused app"
+pkgdesc="Volume wheel and app channels for PipeWire and EasyEffects"
 arch=('x86_64')
 url="https://github.com/Extrautior/noisetoggle-linux"
 license=('MIT')
-depends=('openxlr' 'pipewire' 'dbus' 'fontconfig' 'hicolor-icon-theme')
+depends=('pipewire' 'pipewire-pulse' 'libpulse' 'dbus' 'fontconfig' 'hicolor-icon-theme'
+         'libxkbcommon' 'wayland' 'libglvnd')
+optdepends=('easyeffects: equalizer, surround and microphone effects')
 makedepends=('cargo')
 options=('!debug')
 install=packaging/noisetoggle.install
@@ -27,7 +29,7 @@ package() {
   install -Dm755 "$_target/release/noisetoggle" "$pkgdir/usr/bin/noisetoggle"
   install -Dm644 packaging/70-noisetoggle.rules "$pkgdir/usr/lib/udev/rules.d/70-noisetoggle.rules"
   install -Dm644 packaging/noisetoggle.desktop "$pkgdir/usr/share/applications/noisetoggle.desktop"
-  install -Dm644 packaging/noisetoggle.desktop "$pkgdir/etc/xdg/autostart/noisetoggle.desktop"
+  install -Dm644 packaging/noisetoggle-autostart.desktop "$pkgdir/etc/xdg/autostart/noisetoggle.desktop"
   install -Dm644 packaging/noisetoggle.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/noisetoggle.png"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/noisetoggle/LICENSE"
 }

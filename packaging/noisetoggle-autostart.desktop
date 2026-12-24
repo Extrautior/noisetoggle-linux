@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=NoiseToggle
+Comment=Volume of your apps, in channels
+Exec=noisetoggle --background
+Icon=noisetoggle
+Categories=AudioVideo;Audio;Mixer;

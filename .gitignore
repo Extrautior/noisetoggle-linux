@@ -1,3 +1,4 @@
 /target
 /artifacts
 *.pkg.tar.zst
+/pkg

@@ -186,6 +186,14 @@ impl Canvas {
     }
 }
 
+/// A channel's icon in white, as RGBA, for the window.
+pub fn icon(channel: &str, size: u32) -> Vec<u8> {
+    let mut canvas = Canvas { pixmap: Pixmap::new(size, size).expect("icons have a fixed, valid size") };
+    let side = size as f32;
+    icons::draw(&mut canvas, icons::glyph_for(channel), 0.0, 0.0, side, side * 0.068, 0xFFFF_FFFF);
+    canvas.pixmap.take()
+}
+
 pub fn render(fonts: &mut Fonts, model: &HudModel, scale: u32) -> Pixmap {
     let s = scale as f32;
     let (width, height) = (WIDTH as f32, HEIGHT as f32);

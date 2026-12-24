@@ -1,5 +1,5 @@
-"""End-to-end test: real KWin, PipeWire and OpenXLR, a Wine game and a virtual HS80 wheel."""
-import glob, json, os, re, select, subprocess, sys, tempfile, time, traceback
+"""End-to-end test: real KWin and PipeWire, a Wine game and a virtual HS80 wheel."""
+import glob, json, os, select, socket, subprocess, sys, tempfile, time, traceback
 import dbus, evdev, numpy as np
 from evdev import ecodes as e
 from PIL import Image
@@ -42,26 +42,25 @@ def check(what, passed, detail=""):
 
 
 def mixer():
-    out = subprocess.run(["openxlr-control"], input='{"cmd":"getState"}\n', text=True, capture_output=True, timeout=20).stdout
-    for line in out.splitlines():
-        message = json.loads(line)
-        if message.get("type") == "state" and message.get("mixer"):
-            return message["mixer"]
+    """What NoiseToggle shows in its window."""
+    with socket.socket(socket.AF_UNIX) as window:
+        window.settimeout(10)
+        window.connect(f"{RUN}/noisetoggle/window.sock")
+        snapshot = json.loads(window.makefile().readline())
+    return snapshot["state"] if snapshot["online"] else None
 
 
 def levels():
-    return {c["id"]: round(c["levels"]["monitor"], 3) for c in mixer()["channels"] if not c["hardware"]}
+    return {c["id"]: round(c["volume"], 3) for c in mixer()["channels"]}
 
 
 def app(name):
-    return next((s for s in mixer()["streams"] if name in (s["identity"] + s["label"]).lower()), None)
+    return next((s for s in mixer()["apps"] if s["serials"] and name in (s["identity"] + s["label"]).lower()), None)
 
 
 def tone(hertz):
     """Loudness of one tone in what the headphones would play."""
-    sinks = subprocess.check_output(["pactl", "list", "short", "sinks"], text=True)
-    sink = next(l.split("\t")[1] for l in sinks.splitlines() if re.search(r"OpenXLR.*monitor$", l.split("\t")[1]))
-    raw = subprocess.run(["timeout", "1.5", "parec", "-d", sink + ".monitor", "--format=float32le", "--rate=48000", "--channels=1", "--latency-msec=30"], capture_output=True).stdout
+    raw = subprocess.run(["timeout", "1.5", "parec", "-d", "headset.monitor", "--format=float32le", "--rate=48000", "--channels=1", "--latency-msec=30"], capture_output=True).stdout
     data = np.frombuffer(raw[: len(raw) // 4 * 4], dtype=np.float32)[-48000:]
     spectrum = np.abs(np.fft.rfft(data * np.hanning(len(data))))
     at = round(hertz * len(data) / 48000)
@@ -171,9 +170,10 @@ subprocess.run("env | grep -E 'DISPLAY|XAUTH'; ls -l /tmp/.X11-unix; xdpyinfo | 
 start("pipewire", "pipewire")
 until("the PipeWire server", lambda: subprocess.run(["pw-cli", "info", "0"], capture_output=True, timeout=5).returncode == 0)
 start("wireplumber", "wireplumber")
-start("pipewire-pulse", "pipewire-pulse")
+pulse = start("pipewire-pulse", "pipewire-pulse")
 until("PipeWire", lambda: subprocess.run(["pactl", "info"], capture_output=True).returncode == 0)
 subprocess.check_call(["pactl", "load-module", "module-null-sink", "sink_name=headset"])
+subprocess.check_call(["pactl", "set-default-sink", "headset"])
 
 # --- the wheel: same name, ids and keys as the headset's media-key interface --
 wheel = evdev.UInput({e.EV_KEY: [e.KEY_VOLUMEUP, e.KEY_VOLUMEDOWN, e.KEY_MUTE, e.KEY_PLAYPAUSE]},
@@ -201,19 +201,13 @@ def heard(device, key):
     return found
 
 
-# --- NoiseToggle first, as at login, then OpenXLR ----------------------------
-start("noisetoggle", "noisetoggle")
+# --- NoiseToggle, started as at login -----------------------------------------
+start("noisetoggle", "noisetoggle", "--background")
 time.sleep(5)
 start("watcher", "python", "/src/ci/watcher.py")
 subprocess.run("sudo chmod 666 /dev/input/event*", shell=True)
 passed_on = until("pass-through device", lambda: next((d for d in map(evdev.InputDevice, evdev.list_devices()) if d.name == "NoiseToggle media keys"), None))
-time.sleep(3)
-turn(1)
-check("without OpenXLR the wheel still reaches the desktop", heard(passed_on, e.KEY_VOLUMEUP))
-
-start("openxlr", "openxlr-daemon", OPENXLR_BUILD_MIXER="1")
-until("OpenXLR", mixer, 90)
-time.sleep(6)
+until("NoiseToggle to see the sound system", mixer)
 
 # --- a Windows game and a music player ---------------------------------------
 subprocess.check_call(["x86_64-w64-mingw32-gcc", "/src/ci/fakegame.c", "-o", "/tmp/FakeGame.exe", "-mwindows", "-lwinmm", "-lgdi32"])
@@ -223,8 +217,8 @@ until("mpv", lambda: app("mpv") and app("mpv")["active"], 40)
 start("wine", "env", "-u", "WAYLAND_DISPLAY", "wine", "/tmp/FakeGame.exe", WINEDEBUG="fixme-all", WINEDLLOVERRIDES="mscoree,mshtml=")
 until("the game", lambda: app("fakegame") and app("fakegame")["active"], 180)
 time.sleep(4)
-check("the game lands in Game without setup", app("fakegame")["channelId"] == "game")
-check("the player lands in Music", app("mpv")["channelId"] == "music")
+check("the game lands in Game without setup", app("fakegame")["channel_id"] == "game")
+check("the player lands in Music", app("mpv")["channel_id"] == "music")
 game = int(subprocess.check_output(["pgrep", "-f", "FakeGame.exe"], text=True).split()[-1])
 
 
@@ -242,7 +236,7 @@ def streams(when):
     names = {o["id"]: o["info"]["props"].get("node.name") for o in dump if o["type"].endswith(":Node")}
     for o in dump:
         props = (o.get("info") or {}).get("props") or {}
-        if props.get("media.class") == "Stream/Output/Audio" and "OpenXLR" not in str(props.get("node.name")):
+        if props.get("media.class") == "Stream/Output/Audio":
             to = {names.get(l["info"]["input-node-id"]) for l in dump if l["type"].endswith(":Link") and l["info"]["output-node-id"] == o["id"]}
             print(f"note  {when}: {props.get('node.name')} pid {props.get('application.process.id')} {o['info']['state']} serial {props.get('object.serial')} -> {to}")
 
@@ -257,7 +251,7 @@ def _():
     heard(bystander, 0)
     before, loud = levels(), (tone(440), tone(1000))
     streams("after listening")
-    print("note  OpenXLR says:", app("fakegame"))
+    print("note  NoiseToggle says:", app("fakegame"))
     turn(-10)
     streams("after the turn")
     after, quiet = levels(), (tone(440), tone(1000))
@@ -306,15 +300,15 @@ def _():
 @section("tray menu", "menu")
 def _():
     print("tray menu:\n  " + "\n  ".join(menu(None)))
-    menu(("mpv", "SFX"))
-    until("the move", lambda: app("mpv")["channelId"] == "sfx", 10)
+    menu(("mpv", "Browser"))
+    until("the move", lambda: app("mpv")["channel_id"] == "browser", 10)
     check("an app can be put in a channel from the tray", True)
     time.sleep(2.5)
     activate(music.pid)
     before = levels()
     turn(-5)
     after = levels()
-    check("...and the wheel follows it there", abs(before["sfx"] - after["sfx"] - 0.1) < 0.011 and before["music"] == after["music"], f"{before} -> {after}")
+    check("...and the wheel follows it there", abs(before["browser"] - after["browser"] - 0.1) < 0.011 and before["music"] == after["music"], f"{before} -> {after}")
 
 
 @section("app only", "menu")
@@ -322,12 +316,22 @@ def _():
     menu(("Change only that app",))
     time.sleep(2.5)
     activate(game)
-    until("the volume of the game", lambda: app("fakegame").get("liveVolume"))
-    before, volume = levels(), app("fakegame")["liveVolume"]
+    before, volume = levels(), app("fakegame")["volume"]
     turn(-10)
-    after, now = levels(), app("fakegame")["liveVolume"]
+    after, now = levels(), app("fakegame")["volume"]
     screenshot("popup-app-only")
     check("app-only mode lowers just the game", before == after and abs(volume - now - 0.2) < 0.03, f"{volume} -> {now}")
+
+
+@section("window", "menu")
+def _():
+    window = start("window", "noisetoggle")
+    until("the window", lambda: activate(window.pid) or f"WINDOW {window.pid} " in open(kwin_log, errors="replace").read(), 20)
+    time.sleep(2)
+    screenshot("window")
+    check("starting it again opens the window", window.poll() is None)
+    window.terminate()
+
 
 check("KWin ran all the way through", kwin.poll() is None)
 
@@ -335,20 +339,21 @@ check("KWin ran all the way through", kwin.poll() is None)
 # --- restarts ----------------------------------------------------------------
 @section("restarts", "restarts")
 def _():
-    subprocess.run(["pkill", "-TERM", "-f", "OpenXLR.Daemon"])
-    time.sleep(8)
+    pulse.terminate()
+    pulse.wait()
+    until("the sound system to be gone", lambda: mixer() is None)
     heard(passed_on, 0)
     turn(1)
-    check("with OpenXLR gone the wheel goes back to the desktop", heard(passed_on, e.KEY_VOLUMEUP))
-    start("openxlr2", "openxlr-daemon", OPENXLR_BUILD_MIXER="1")
-    until("OpenXLR again", mixer, 90)
-    time.sleep(12)
-    activate(game)
-    volume = levels()["game"]
-    turn(5)
-    now = levels()["game"]
-    check("it reconnects by itself", now > volume, f"{volume} -> {now}")
-    check("a second copy refuses to start", "already running" in subprocess.run(["noisetoggle"], capture_output=True, text=True, timeout=10).stdout)
+    check("with the sound system gone the wheel goes back to the desktop", heard(passed_on, e.KEY_VOLUMEUP))
+    start("pipewire-pulse2", "pipewire-pulse")
+    # The player talks to PipeWire itself, so it kept playing.
+    until("the player again", lambda: app("mpv") and app("mpv")["active"])
+    activate(music.pid)
+    volume = levels()["music"]
+    turn(-5)
+    now = levels()["music"]
+    check("it reconnects by itself", now < volume, f"{volume} -> {now}")
+    check("a second copy refuses to start", "already running" in subprocess.run(["noisetoggle", "--background"], capture_output=True, text=True, timeout=10).stdout)
     usage = subprocess.check_output(["ps", "-C", "noisetoggle", "-o", "cputimes=,etimes=,rss="], text=True).split()
     print(f"cpu seconds {usage[0]} of {usage[1]}, memory {int(usage[2]) // 1024} MB")
 

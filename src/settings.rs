@@ -15,12 +15,7 @@ pub struct Settings {
     /// Browse only channels that are playing sound.
     pub only_active_channels: bool,
     pub show_hud: bool,
-    /// Mix id in OpenXLR. Empty means the default monitor mix (what you hear).
-    pub mix: String,
     pub step_percent: u32,
-    /// Meter position (0 = -60 dBFS, 1 = 0 dBFS) above which a channel is active.
-    pub activity_threshold: f32,
-    pub active_hold_ms: u64,
     pub hud_hide_ms: u64,
     pub hud_opacity: f32,
     /// Output name such as "DP-1". Empty means the screen in use.
@@ -30,6 +25,17 @@ pub struct Settings {
     pub wheel_devices: Vec<String>,
 }
 
+/// A crash halfway must not leave half a file.
+pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("toml.new");
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, path)?;
+    Ok(())
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -37,10 +43,7 @@ impl Default for Settings {
             focused_app_only: false,
             only_active_channels: true,
             show_hud: true,
-            mix: String::new(),
             step_percent: 2,
-            activity_threshold: 0.16,
-            active_hold_ms: 3_500,
             hud_hide_ms: 1_800,
             hud_opacity: 0.9,
             hud_output: String::new(),
@@ -71,21 +74,13 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let temporary = path.with_extension("toml.new");
-        std::fs::write(&temporary, toml::to_string_pretty(self)?)?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
+        write_atomic(path, &toml::to_string_pretty(self)?)
     }
 
     fn normalized(mut self) -> Self {
         self.step_percent = self.step_percent.clamp(1, 25);
         self.hud_hide_ms = self.hud_hide_ms.clamp(300, 30_000);
-        self.active_hold_ms = self.active_hold_ms.clamp(100, 60_000);
         let or = |value: f32, default: f32| if value.is_finite() { value } else { default };
-        self.activity_threshold = or(self.activity_threshold, 0.16).clamp(0.0, 1.0);
         self.hud_opacity = or(self.hud_opacity, 0.9).clamp(0.2, 1.0);
         self
     }
@@ -97,10 +92,10 @@ mod tests {
 
     #[test]
     fn partial_files_keep_defaults_and_bad_numbers_are_limited() {
-        let settings: Settings = toml::from_str("step_percent = 900\nmix = \"stream\"").unwrap();
+        let settings: Settings = toml::from_str("step_percent = 900\nhud_output = \"DP-1\"").unwrap();
         let settings = settings.normalized();
         assert_eq!(settings.step_percent, 25);
-        assert_eq!(settings.mix, "stream");
+        assert_eq!(settings.hud_output, "DP-1");
         assert!(settings.follow_focused_app);
     }
 

@@ -3,7 +3,7 @@
 //! A grabbed device reaches only this program, which keeps the desktop from
 //! changing the system volume as well. Every other key on it (play, next) is
 //! passed on through a virtual device, and so is the wheel itself while
-//! OpenXLR is not running.
+//! there is no sound system.
 
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
