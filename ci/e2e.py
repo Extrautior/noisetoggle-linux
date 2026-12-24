@@ -1,11 +1,12 @@
 """End-to-end test: real KWin, PipeWire and OpenXLR, a Wine game and a virtual HS80 wheel."""
-import contextlib, glob, json, os, re, select, subprocess, sys, tempfile, time, traceback
+import glob, json, os, re, select, subprocess, sys, tempfile, time, traceback
 import dbus, evdev, numpy as np
 from evdev import ecodes as e
 from PIL import Image
 
 RUN = os.environ["XDG_RUNTIME_DIR"]
 OUT = "/artifacts"
+PART = os.environ["PART"]
 pictures = True
 children = []
 failures = 0
@@ -67,15 +68,19 @@ def tone(hertz):
     return float(spectrum[at - 3 : at + 4].max()) / len(data)
 
 
-@contextlib.contextmanager
-def section(name):
-    global failures
-    try:
-        yield
-    except (Exception, SystemExit):
-        failures += 1
-        print(f"FAIL  {name} broke off")
-        traceback.print_exc(file=sys.stdout)
+def section(name, part=None):
+    """Runs the function below it, in its part of the test only."""
+    def run(body):
+        global failures
+        if part not in (None, PART):
+            return
+        try:
+            body()
+        except (Exception, SystemExit):
+            failures += 1
+            print(f"FAIL  {name} broke off")
+            traceback.print_exc(file=sys.stdout)
+    return run
 
 
 bus = dbus.SessionBus()
@@ -102,7 +107,7 @@ def screenshot(name):
     os.close(write)
     with os.fdopen(read, "rb") as pipe:
         raw = pipe.read()
-    image = Image.frombuffer("RGBA", (int(info["width"]), int(info["height"])), raw, "raw", "BGRA", int(info["stride"]), 1).convert("RGB")
+    image = Image.frombuffer("RGBA", (int(info["width"]), int(info["height"])), raw, "raw", "RGBA" if int(info["format"]) in (16, 17, 18) else "BGRA", int(info["stride"]), 1).convert("RGB")
     image.save(f"{OUT}/{name}.png")
     return image
 
@@ -137,13 +142,14 @@ def menu(item):
 # --- the desktop and audio system -------------------------------------------
 def desktop(log):
     process = start(log, "kwin_wayland", "--virtual", "--width", "1920", "--height", "1080", "--xwayland", "--no-lockscreen",
-                    "--socket", "wayland-t", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1", QT_FORCE_STDERR_LOGGING="1",
+                    "--socket", "wayland-t", f"env > {RUN}/session-env", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1", QT_FORCE_STDERR_LOGGING="1",
                     QT_LOGGING_RULES="kwin_scripting.debug=true;js.debug=true")
     until("KWin", lambda: os.path.exists(f"{RUN}/wayland-t") and bus.name_has_owner("org.kde.KWin"))
     time.sleep(2)
     return process
 
 
+kwin_log = f"{OUT}/kwin.log"
 kwin = desktop("kwin")
 try:
     screenshot("empty-desktop")
@@ -155,12 +161,13 @@ except Exception as error:
     print(f"note  KWin exit code after that: {kwin.poll()}")
     if kwin.poll() is not None:
         subprocess.run("rm -f " + RUN + "/wayland-t*", shell=True)
+        kwin_log = f"{OUT}/kwin-again.log"
         kwin = desktop("kwin-again")
 os.environ["WAYLAND_DISPLAY"] = "wayland-t"
-os.environ["DISPLAY"] = until("XWayland", lambda: max(glob.glob("/tmp/.X11-unix/X*"), key=os.path.getmtime).replace("/tmp/.X11-unix/X", ":"))
-xauth = glob.glob(f"{RUN}/xauth_*")
-if xauth:
-    os.environ["XAUTHORITY"] = max(xauth, key=os.path.getmtime)
+for line in until("XWayland", lambda: [l for l in open(f"{RUN}/session-env").read().splitlines() if l.startswith("DISPLAY=")] and open(f"{RUN}/session-env").read()).splitlines():
+    if line.startswith(("DISPLAY=", "XAUTHORITY=")):
+        os.environ.update([line.split("=", 1)])
+subprocess.run("env | grep -E 'DISPLAY|XAUTH'; ls -l /tmp/.X11-unix; xdpyinfo | head -5", shell=True)
 start("pipewire", "pipewire")
 start("wireplumber", "wireplumber")
 start("pipewire-pulse", "pipewire-pulse")
@@ -211,18 +218,25 @@ time.sleep(6)
 subprocess.check_call(["x86_64-w64-mingw32-gcc", "/src/ci/fakegame.c", "-o", "/tmp/FakeGame.exe", "-mwindows", "-lwinmm", "-lgdi32"])
 music = start("mpv", "mpv", "--force-window", "--loop-file=inf", "--volume=60", "--ao=pipewire", "--vo=wlshm", "av://lavfi:sine=frequency=1000")
 until("mpv", lambda: app("mpv") and app("mpv")["active"], 40)
-start("wine", "wine", "/tmp/FakeGame.exe", WINEDEBUG="fixme-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+# As Proton does by default, through XWayland.
+start("wine", "env", "-u", "WAYLAND_DISPLAY", "wine", "/tmp/FakeGame.exe", WINEDEBUG="fixme-all", WINEDLLOVERRIDES="mscoree,mshtml=")
 until("the game", lambda: app("fakegame") and app("fakegame")["active"], 180)
 time.sleep(4)
 check("the game lands in Game without setup", app("fakegame")["channelId"] == "game")
 check("the player lands in Music", app("mpv")["channelId"] == "music")
 game = int(subprocess.check_output(["pgrep", "-f", "FakeGame.exe"], text=True).split()[-1])
-print("game processes:\n" + subprocess.check_output("pgrep -af -i fakegame; echo DISPLAY=$DISPLAY; ls -l /tmp/.X11-unix", shell=True, text=True))
-activate(game)
-subprocess.run("pactl list sink-inputs | grep -E 'Sink Input|Sink:|Corked|Mute|Volume:|process.id|process.binary|node.name'; pw-link -l | grep -iA3 fakegame", shell=True)
-print("".join(l for name in glob.glob(f"{OUT}/kwin*.log") for l in open(name, errors="replace") if "WINDOW" in l))
 
-with section("focused game"):
+
+def game_window():
+    activate(game)
+    return "Fake Game" in open(kwin_log, errors="replace").read()
+
+
+until("the game's window", game_window)
+
+
+@section("focused game", "focus")
+def _():
     heard(bystander, 0)
     before, loud = levels(), (tone(440), tone(1000))
     turn(-10)
@@ -238,19 +252,24 @@ with section("focused game"):
     check_popup("the popup goes away", "popup-gone", shown=False)
 
 
-with section("media keys"):
+@section("media keys", "focus")
+def _():
     heard(passed_on, 0)
     turn(1, e.KEY_PLAYPAUSE)
     check("play/pause still works", heard(passed_on, e.KEY_PLAYPAUSE))
 
-with section("focused player"):
+
+@section("focused player", "focus")
+def _():
     activate(music.pid)
     before = levels()
     turn(-5)
     after = levels()
     check("player focused: the wheel moves Music", abs(before["music"] - after["music"] - 0.1) < 0.011 and before["game"] == after["game"], f"{before} -> {after}")
 
-with section("choosing by hand"):
+
+@section("choosing by hand", "focus")
+def _():
     time.sleep(2.5)
     activate(game)
     before = levels()
@@ -261,8 +280,10 @@ with section("choosing by hand"):
     after = levels()
     check("pressing chooses another channel by hand", before["game"] == after["game"] and abs(before["music"] - after["music"] - 0.06) < 0.011, f"{before} -> {after}")
 
+
 # --- the tray menu -----------------------------------------------------------
-with section("tray menu"):
+@section("tray menu", "menu")
+def _():
     print("tray menu:\n  " + "\n  ".join(menu(None)))
     menu(("mpv", "SFX"))
     until("the move", lambda: app("mpv")["channelId"] == "sfx", 10)
@@ -274,7 +295,9 @@ with section("tray menu"):
     after = levels()
     check("...and the wheel follows it there", abs(before["sfx"] - after["sfx"] - 0.1) < 0.011 and before["music"] == after["music"], f"{before} -> {after}")
 
-with section("app only"):
+
+@section("app only", "menu")
+def _():
     menu(("Change only that app",))
     time.sleep(2.5)
     activate(game)
@@ -286,8 +309,10 @@ with section("app only"):
 
 check("KWin ran all the way through", kwin.poll() is None)
 
+
 # --- restarts ----------------------------------------------------------------
-with section("restarts"):
+@section("restarts", "restarts")
+def _():
     subprocess.run(["pkill", "-TERM", "-f", "OpenXLR.Daemon"])
     time.sleep(8)
     heard(passed_on, 0)
@@ -297,15 +322,17 @@ with section("restarts"):
     until("OpenXLR again", mixer, 90)
     time.sleep(12)
     activate(game)
-    volume = app("fakegame")["liveVolume"]
+    volume = levels()["game"]
     turn(5)
-    now = app("fakegame")["liveVolume"]
+    now = levels()["game"]
     check("it reconnects by itself", now > volume, f"{volume} -> {now}")
     check("a second copy refuses to start", "already running" in subprocess.run(["noisetoggle"], capture_output=True, text=True, timeout=10).stdout)
     usage = subprocess.check_output(["ps", "-C", "noisetoggle", "-o", "cputimes=,etimes=,rss="], text=True).split()
     print(f"cpu seconds {usage[0]} of {usage[1]}, memory {int(usage[2]) // 1024} MB")
 
-with section("desktop restart"):
+
+@section("desktop restart", "restarts")
+def _():
     kwin.kill()
     kwin.wait()
     time.sleep(2)

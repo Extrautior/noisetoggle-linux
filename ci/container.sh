@@ -54,7 +54,7 @@ openxlr)
   quiet sudo -u tester bash -euc 'cd ~; git clone -q https://aur.archlinux.org/openxlr.git; cd openxlr; PKGDEST=/cache makepkg -s --noconfirm'
   ;;
 desktop)
-  packages sudo pipewire pipewire-pulse pipewire-audio wireplumber libpulse dbus kwin xorg-xwayland mesa \
+  packages sudo pipewire pipewire-pulse pipewire-audio wireplumber libpulse dbus kwin xorg-xwayland xorg-xdpyinfo mesa \
     vulkan-swrast wine mingw-w64-gcc mpv ttf-dejavu noto-fonts procps-ng \
     python-evdev python-dbus python-gobject python-numpy python-pillow
   user /artifacts
@@ -63,6 +63,6 @@ desktop)
   chmod 666 /dev/uinput; chmod 666 /dev/dri/* || true
   runtime=/run/user/$(id -u tester)
   install -d -m700 -o tester "$runtime"
-  sudo -u tester env XDG_RUNTIME_DIR="$runtime" HOME=/home/tester dbus-run-session -- python -u /src/ci/e2e.py
+  sudo -u tester env XDG_RUNTIME_DIR="$runtime" HOME=/home/tester PART="$2" dbus-run-session -- python -u /src/ci/e2e.py
   ;;
 esac

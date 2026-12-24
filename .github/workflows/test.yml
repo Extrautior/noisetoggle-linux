@@ -44,6 +44,9 @@ jobs:
 
   desktop:
     needs: [package, openxlr]
+    strategy:
+      fail-fast: false
+      matrix: { part: [focus, menu, restarts] }
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -58,9 +61,9 @@ jobs:
           sudo modprobe vgem || true
           sudo chmod 666 /dev/dri/* || true
           ls -l /dev/uinput /dev/dri || true
-      - run: $RUN desktop
+      - run: $RUN desktop ${{ matrix.part }}
       - if: always()
         run: sudo chown -R "$USER" artifacts
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: desktop, path: artifacts }
+        with: { name: "desktop-${{ matrix.part }}", path: artifacts }
