@@ -252,6 +252,7 @@ streams("before the first turn")
 
 @section("focused game", "focus")
 def _():
+    until("the game to be heard", lambda: tone(440) > 0.001)
     heard(bystander, 0)
     before, loud = levels(), (tone(440), tone(1000))
     streams("after listening")
