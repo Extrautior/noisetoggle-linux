@@ -66,7 +66,6 @@ async fn run() -> anyhow::Result<()> {
 
     let hud = hud::spawn(screens_tx);
     let controller = Controller::new(settings.clone(), path, commands_tx, hud, capture.clone());
-    let icon = tray::Tray { model: Default::default(), actions: tray_tx };
     let (ready_tx, tray_ready) = unbounded_channel();
     tokio::spawn(show_tray(tray_tx, ready_tx));
     tokio::spawn(mixer::run(mixer_tx, commands));
