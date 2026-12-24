@@ -142,7 +142,7 @@ def menu(item):
 # --- the desktop and audio system -------------------------------------------
 def desktop(log):
     process = start(log, "kwin_wayland", "--virtual", "--width", "1920", "--height", "1080", "--xwayland", "--no-lockscreen",
-                    "--socket", "wayland-t", f"env > {RUN}/session-env", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1", QT_FORCE_STDERR_LOGGING="1",
+                    "--socket", "wayland-t", f"sh -c 'env > {RUN}/session-env'", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1", QT_FORCE_STDERR_LOGGING="1",
                     QT_LOGGING_RULES="kwin_scripting.debug=true;js.debug=true")
     until("KWin", lambda: os.path.exists(f"{RUN}/wayland-t") and bus.name_has_owner("org.kde.KWin"))
     time.sleep(2)
