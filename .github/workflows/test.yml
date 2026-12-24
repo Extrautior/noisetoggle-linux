@@ -31,19 +31,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: package, path: artifacts }
 
-  openxlr:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - id: cache
-        uses: actions/cache@v4
-        with: { path: cache, key: openxlr-0.9.10-2-generic }
-      - if: steps.cache.outputs.cache-hit != 'true'
-        run: mkdir -p cache artifacts && $RUN openxlr && sudo chown -R "$USER" cache
-
   desktop:
-    needs: [package, openxlr]
+    needs: package
     strategy:
       fail-fast: false
       matrix: { part: [focus, menu, restarts], copy: [1, 2, 3] }
@@ -51,8 +40,6 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache/restore@v4
-        with: { path: cache, key: openxlr-0.9.10-2-generic, fail-on-cache-miss: true }
       - uses: actions/download-artifact@v4
         with: { name: package, path: artifacts }
       - name: Virtual input and graphics devices
