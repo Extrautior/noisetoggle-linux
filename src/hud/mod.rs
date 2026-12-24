@@ -146,7 +146,7 @@ impl Hud {
             };
         let opacity = (window.opacity * 255.0) as u32;
         // RGBA to the little-endian ARGB that Wayland expects, both premultiplied.
-        for (to, from) in pixels.chunks_exact_mut(4).zip(pixmap.data().chunks_exact(4)) {
+        for (to, from) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(pixmap.data().as_chunks::<4>().0) {
             for (index, source) in [2, 1, 0, 3].into_iter().enumerate() {
                 to[index] = (u32::from(from[source]) * opacity / 255) as u8;
             }

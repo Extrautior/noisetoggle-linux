@@ -317,7 +317,7 @@ mod tests {
     fn inactive_retention_is_limited_to_classic_or_locked_manual_adjustment() {
         let view = one_active_channel();
         let classic = settings(false);
-        let mut classic_state = WheelState::new();
+        let mut classic_state = WheelState::default();
         assert!(!classic_state.retains_inactive_selection(&classic));
         classic_state.process(WheelAction::Press, Duration::ZERO, &classic, &view);
         assert!(classic_state.adjusting());
@@ -379,7 +379,7 @@ mod tests {
 
         // Classic mode toggles adjustment on any non-empty channel list too.
         let classic = settings(false);
-        let mut classic_state = WheelState::new();
+        let mut classic_state = WheelState::default();
         classic_state.process(WheelAction::Press, Duration::ZERO, &classic, &silent);
         assert!(classic_state.adjusting());
     }

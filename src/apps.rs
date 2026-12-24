@@ -98,7 +98,7 @@ fn parse(dump: &Value) -> Vec<Stream> {
 
 /// Streams of the focused process: its own, those of its child processes
 /// (browsers play from a helper), or those of the same Flatpak.
-pub fn focused<'a>(streams: &'a [Stream], focused_pid: u32) -> Vec<&'a Stream> {
+pub fn focused(streams: &[Stream], focused_pid: u32) -> Vec<&Stream> {
     if focused_pid <= 1 {
         return Vec::new();
     }
