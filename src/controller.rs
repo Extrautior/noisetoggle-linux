@@ -11,7 +11,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde_json::Value;
 use smithay_client_toolkit::reexports::calloop::channel::Sender;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::apps::{self, Stream};
@@ -30,6 +30,9 @@ const SETTLE: Duration = Duration::from_millis(600);
 /// Time between attempts to bring back a popup lost to a desktop restart.
 const HUD_RETRY: Duration = Duration::from_secs(3);
 const STREAMS_FRESH: Duration = Duration::from_millis(1_500);
+/// The longest a turn waits to learn where the focused app plays.
+const STREAMS_WAIT: Duration = Duration::from_millis(400);
+const STREAMS_LIMIT: Duration = Duration::from_secs(5);
 
 pub struct Inputs {
     pub wheel: UnboundedReceiver<WheelAction>,
@@ -69,6 +72,10 @@ pub struct Controller {
     unmatched: u32,
     streams: Vec<Stream>,
     streams_read: Option<Instant>,
+    /// A look at the streams is under way; its answer arrives in `streams_rx`.
+    reading: bool,
+    streams_tx: UnboundedSender<Option<Vec<Stream>>>,
+    streams_rx: UnboundedReceiver<Option<Vec<Stream>>>,
     peaks: HashMap<String, f32>,
     last_active: HashMap<String, Instant>,
     wheel: WheelState,
@@ -88,6 +95,7 @@ impl Controller {
         screens_found: UnboundedSender<Vec<String>>,
         capture: Arc<AtomicBool>,
     ) -> Self {
+        let (streams_tx, streams_rx) = unbounded_channel();
         Self {
             wheel: WheelState::for_foreground_follow(settings.follow_focused_app),
             settings,
@@ -107,6 +115,9 @@ impl Controller {
             unmatched: 0,
             streams: Vec::new(),
             streams_read: None,
+            reading: false,
+            streams_tx,
+            streams_rx,
             peaks: HashMap::new(),
             last_active: HashMap::new(),
             selection: None,
@@ -132,8 +143,9 @@ impl Controller {
                 Some(event) = inputs.mixer.recv() => self.mixer_event(event),
                 Some(pid) = inputs.focus.recv() => {
                     self.focused = pid;
-                    self.read_streams().await;
+                    self.read_streams();
                 }
+                Some(streams) = self.streams_rx.recv() => self.streams_found(streams),
                 Some(name) = inputs.wheel_found.recv() => {
                     eprintln!("wheel: using {name}");
                     if !self.wheels.contains(&name) {
@@ -170,7 +182,12 @@ impl Controller {
                 }
                 self.online = true;
                 self.status = "Connected to OpenXLR".into();
-                self.state = state;
+                let before = std::mem::replace(&mut self.state, state);
+                // OpenXLR leaves out the volume of an app that is quiet.
+                for app in self.state.streams.iter_mut().filter(|app| app.live_volume.is_none()) {
+                    app.live_volume =
+                        before.streams.iter().find(|old| old.identity == app.identity).and_then(|old| old.live_volume);
+                }
                 let now = Instant::now();
                 self.recent.retain(|(_, _, _, at)| now - *at < SETTLE);
                 for (target, mix, value, _) in &self.recent {
@@ -207,16 +224,54 @@ impl Controller {
         }
     }
 
-    async fn read_streams(&mut self) {
-        // The desktop must never wait on this: a slow answer means the wheel
-        // works from what was known before.
-        match timeout(Duration::from_millis(400), apps::snapshot()).await {
-            Ok(Ok(streams)) => {
-                self.streams = streams;
-                self.streams_read = Some(Instant::now());
-            }
-            Ok(Err(error)) => eprintln!("apps: {error:#}"),
-            Err(_) => eprintln!("apps: PipeWire took too long to answer"),
+    /// Asks PipeWire what plays where, without waiting for the answer: a busy
+    /// computer can take long over it, and the wheel must not feel that.
+    fn read_streams(&mut self) {
+        if self.reading {
+            return;
+        }
+        self.reading = true;
+        let answer = self.streams_tx.clone();
+        tokio::spawn(async move {
+            let streams = match timeout(STREAMS_LIMIT, apps::snapshot()).await {
+                Ok(Ok(streams)) => Some(streams),
+                Ok(Err(error)) => {
+                    eprintln!("apps: {error:#}");
+                    None
+                }
+                Err(_) => {
+                    eprintln!("apps: PipeWire took too long to answer");
+                    None
+                }
+            };
+            let _ = answer.send(streams);
+        });
+    }
+
+    fn streams_found(&mut self, streams: Option<Vec<Stream>>) {
+        self.reading = false;
+        self.streams_read = Some(Instant::now());
+        if let Some(streams) = streams {
+            self.streams = streams;
+        }
+    }
+
+    /// Brings the streams up to date for a turn. It waits, and only briefly,
+    /// when nothing is known yet about the focused app.
+    async fn refresh_streams(&mut self) {
+        if self.streams_read.is_some_and(|at| at.elapsed() <= STREAMS_FRESH) {
+            return;
+        }
+        self.read_streams();
+        let known = self.streams_read.is_some()
+            && apps::focused(&self.streams, self.focused).into_iter().any(|stream| !self.channels_of(stream).is_empty());
+        if known {
+            return;
+        }
+        match timeout(STREAMS_WAIT, self.streams_rx.recv()).await {
+            Ok(Some(streams)) => self.streams_found(streams),
+            // Not again for every click of the same turn.
+            _ => self.streams_read = Some(Instant::now()),
         }
     }
 
@@ -292,17 +347,14 @@ impl Controller {
         apps::focused(&self.streams, self.focused)
             .into_iter()
             .find_map(|stream| apps::app_for(&self.state.streams, stream))
-            .filter(|app| app.live_volume.is_some())
     }
 
     async fn turn(&mut self, action: WheelAction) {
         if !self.online {
             return;
         }
-        if self.settings.follow_focused_app
-            && self.streams_read.is_none_or(|at| at.elapsed() > STREAMS_FRESH)
-        {
-            self.read_streams().await;
+        if self.settings.follow_focused_app {
+            self.refresh_streams().await;
         }
         let settings = self.wheel_settings();
         let now = self.started.elapsed();
@@ -316,8 +368,14 @@ impl Controller {
         {
             let step = f64::from(self.settings.step_percent) / 100.0;
             let step = if action == WheelAction::Clockwise { step } else { -step };
+            // Guessing could make it jump, and its channel must stay as it is.
+            let Some(current) = app.live_volume else {
+                let status = format!("{} has not played yet", app.label);
+                self.target = None;
+                self.render(&status);
+                return;
+            };
             // An app that OpenXLR boosted above 100% may come down from there.
-            let current = app.live_volume.unwrap_or(1.0);
             let level = (current + step).clamp(0.0, current.max(1.0));
             let identity = app.identity.clone();
             let _ = self.commands.send(mixer::set_app_volume(&identity, level));
@@ -495,7 +553,6 @@ fn store(state: &mut MixerState, target: &Target, mix: &str, level: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc::unbounded_channel;
 
     fn controller() -> (Controller, UnboundedReceiver<Value>) {
         let (commands, sent) = unbounded_channel();
@@ -557,6 +614,46 @@ mod tests {
         controller.turn(WheelAction::CounterClockwise).await;
         assert_eq!(sent.try_recv().unwrap(), mixer::set_app_volume("game.x86", 0.98));
         assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn app_only_mode_never_moves_the_channel_of_a_quiet_app() {
+        let (mut controller, mut sent) = controller();
+        controller.settings.focused_app_only = true;
+        controller.focused = 4242;
+        // Left out after it was known: the known volume still counts.
+        let mut quiet = controller.state.clone();
+        quiet.streams[0].live_volume = None;
+        controller.mixer_event(MixerEvent::State(quiet));
+        controller.turn(WheelAction::CounterClockwise).await;
+        assert_eq!(sent.try_recv().unwrap(), mixer::set_app_volume("game.x86", 0.98));
+        // Never known: nothing moves.
+        controller.state.streams[0].live_volume = None;
+        controller.turn(WheelAction::CounterClockwise).await;
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_does_not_hold_up_a_known_app() {
+        let (mut controller, mut sent) = controller();
+        controller.focused = 4242;
+        // Out of date, and an answer that never comes.
+        controller.streams_read = Instant::now().checked_sub(Duration::from_secs(60));
+        controller.reading = true;
+        let started = Instant::now();
+        for _ in 0..10 {
+            controller.turn(WheelAction::CounterClockwise).await;
+        }
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(sent.try_recv().unwrap(), mixer::set_level("game", "monitor", 0.48));
+        // An unknown app is waited for once, not at every click.
+        controller.focused = 1;
+        controller.streams_read = None;
+        let started = Instant::now();
+        for _ in 0..10 {
+            controller.turn(WheelAction::CounterClockwise).await;
+        }
+        assert!(started.elapsed() < Duration::from_millis(800));
     }
 
     #[tokio::test]
