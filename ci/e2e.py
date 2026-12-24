@@ -1,0 +1,253 @@
+"""End-to-end test: real KWin, PipeWire and OpenXLR, a Wine game and a virtual HS80 wheel."""
+import glob, json, os, re, select, subprocess, sys, tempfile, time
+import dbus, evdev, numpy as np
+from evdev import ecodes as e
+from PIL import Image
+
+RUN = os.environ["XDG_RUNTIME_DIR"]
+OUT = "/artifacts"
+children = []
+failures = 0
+
+
+def start(name, *command, **env):
+    log = open(f"{OUT}/{name}.log", "w")
+    process = subprocess.Popen(command, stdout=log, stderr=log, env={**os.environ, **env})
+    children.append(process)
+    return process
+
+
+def until(what, probe, seconds=30):
+    end, value = time.time() + seconds, None
+    while time.time() < end:
+        try:
+            value = probe()
+            if value:
+                return value
+        except Exception as error:
+            value = error
+        time.sleep(0.3)
+    raise SystemExit(f"FAIL  timed out: {what} (last: {value!r})")
+
+
+def check(what, passed, detail=""):
+    global failures
+    failures += not passed
+    print(f"{'ok  ' if passed else 'FAIL'}  {what} {detail}")
+
+
+def mixer():
+    out = subprocess.run(["openxlr-control"], input='{"cmd":"getState"}\n', text=True, capture_output=True, timeout=20).stdout
+    for line in out.splitlines():
+        message = json.loads(line)
+        if message.get("type") == "state" and message.get("mixer"):
+            return message["mixer"]
+
+
+def levels():
+    return {c["id"]: round(c["levels"]["monitor"], 3) for c in mixer()["channels"] if not c["hardware"]}
+
+
+def app(name):
+    return next((s for s in mixer()["streams"] if name in (s["identity"] + s["label"]).lower()), None)
+
+
+def tone(hertz):
+    """Loudness of one tone in what the headphones would play."""
+    sinks = subprocess.check_output(["pactl", "list", "short", "sinks"], text=True)
+    sink = next(l.split("\t")[1] for l in sinks.splitlines() if re.search(r"OpenXLR.*monitor$", l.split("\t")[1]))
+    raw = subprocess.run(["timeout", "1.5", "parec", "-d", sink + ".monitor", "--format=float32le", "--rate=48000", "--channels=1", "--latency-msec=30"], capture_output=True).stdout
+    data = np.frombuffer(raw[: len(raw) // 4 * 4], dtype=np.float32)[-48000:]
+    spectrum = np.abs(np.fft.rfft(data * np.hanning(len(data))))
+    at = round(hertz * len(data) / 48000)
+    return float(spectrum[at - 3 : at + 4].max()) / len(data)
+
+
+bus = dbus.SessionBus()
+
+
+def activate(pid):
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as file:
+        file.write(f"workspace.windowList().forEach(w => {{ if (w.pid == {pid} && w.normalWindow) workspace.activeWindow = w; }});")
+    os.chmod(file.name, 0o644)
+    scripting = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting"), "org.kde.kwin.Scripting")
+    number = scripting.loadScript(file.name, f"test{time.time()}")
+    dbus.Interface(bus.get_object("org.kde.KWin", f"/Scripting/Script{number}"), "org.kde.kwin.Script").run()
+    time.sleep(1)
+
+
+def screenshot(name):
+    read, write = os.pipe()
+    shot = dbus.Interface(bus.get_object("org.kde.KWin", "/org/kde/KWin/ScreenShot2"), "org.kde.KWin.ScreenShot2")
+    info = shot.CaptureWorkspace(dbus.Dictionary({}, signature="sv"), dbus.types.UnixFd(write))
+    os.close(write)
+    with os.fdopen(read, "rb") as pipe:
+        raw = pipe.read()
+    image = Image.frombuffer("RGBA", (int(info["width"]), int(info["height"])), raw, "raw", "BGRA", int(info["stride"]), 1).convert("RGB")
+    image.save(f"{OUT}/{name}.png")
+    return image
+
+
+def menu(item):
+    """The tray menu of the program, as the panel sees it."""
+    name = next(n for n in bus.list_names() if n.startswith("org.kde.StatusNotifierItem"))
+    interface = dbus.Interface(bus.get_object(name, "/MenuBar"), "com.canonical.dbusmenu")
+    def walk(node, path=()):
+        number, properties, sub = node
+        here = path + (str(properties.get("label", "")),)
+        yield here, number
+        for child in sub:
+            yield from walk(child, here)
+    entries = list(walk(interface.GetLayout(0, -1, dbus.Array([], signature="s"))[1]))
+    if item is None:
+        return [" / ".join(filter(None, p)) for p, _ in entries if any(p)]
+    number = next(n for p, n in entries if len(p) >= len(item) and all(w in l for w, l in zip(item, p[1:])) and len(p) == len(item) + 1)
+    interface.Event(number, "clicked", dbus.String("", variant_level=1), dbus.UInt32(0))
+    time.sleep(1.5)
+
+
+# --- the desktop and audio system -------------------------------------------
+start("kwin", "kwin_wayland", "--virtual", "--width", "1920", "--height", "1080", "--xwayland", "--no-lockscreen",
+      "--socket", "wayland-t", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1")
+until("KWin", lambda: os.path.exists(f"{RUN}/wayland-t") and bus.name_has_owner("org.kde.KWin"))
+os.environ["WAYLAND_DISPLAY"] = "wayland-t"
+os.environ["DISPLAY"] = until("XWayland", lambda: (glob.glob("/tmp/.X11-unix/X*") or [""])[0].replace("/tmp/.X11-unix/X", ":"))
+xauth = glob.glob(f"{RUN}/xauth_*")
+if xauth:
+    os.environ["XAUTHORITY"] = xauth[0]
+start("pipewire", "pipewire")
+start("wireplumber", "wireplumber")
+start("pipewire-pulse", "pipewire-pulse")
+until("PipeWire", lambda: subprocess.run(["pactl", "info"], capture_output=True).returncode == 0)
+subprocess.check_call(["pactl", "load-module", "module-null-sink", "sink_name=headset"])
+
+# --- the wheel: same name, ids and keys as the headset's media-key interface --
+wheel = evdev.UInput({e.EV_KEY: [e.KEY_VOLUMEUP, e.KEY_VOLUMEDOWN, e.KEY_MUTE, e.KEY_PLAYPAUSE]},
+                     name="Corsair CORSAIR HS80 MAX WIRELESS Gaming Headset Consumer Control", vendor=0x1B1C, product=0x2A0F)
+time.sleep(1)
+subprocess.run("sudo chmod 666 /dev/input/event*", shell=True)
+bystander = evdev.InputDevice(wheel.device.path)
+
+
+def turn(ticks, key=None):
+    key = key or (e.KEY_VOLUMEUP if ticks > 0 else e.KEY_VOLUMEDOWN)
+    for _ in range(abs(ticks)):
+        for value in (1, 0):
+            wheel.write(e.EV_KEY, key, value)
+            wheel.syn()
+        time.sleep(0.03)
+    time.sleep(0.8)
+
+
+def heard(device, key):
+    found = False
+    while select.select([device], [], [], 0.3)[0]:
+        found |= any(event.type == e.EV_KEY and event.code == key for event in device.read())
+    return found
+
+
+# --- NoiseToggle first, as at login, then OpenXLR ----------------------------
+start("noisetoggle", "noisetoggle")
+time.sleep(5)
+subprocess.run("sudo chmod 666 /dev/input/event*", shell=True)
+passed_on = until("pass-through device", lambda: next((d for d in map(evdev.InputDevice, evdev.list_devices()) if d.name == "NoiseToggle media keys"), None))
+time.sleep(3)
+turn(1)
+check("without OpenXLR the wheel still reaches the desktop", heard(passed_on, e.KEY_VOLUMEUP))
+
+start("openxlr", "openxlr-daemon", OPENXLR_BUILD_MIXER="1")
+until("OpenXLR", mixer, 90)
+time.sleep(6)
+
+# --- a Windows game and a music player ---------------------------------------
+subprocess.check_call(["x86_64-w64-mingw32-gcc", "/src/ci/fakegame.c", "-o", "/tmp/FakeGame.exe", "-mwindows", "-lwinmm", "-lgdi32"])
+music = start("mpv", "mpv", "--force-window", "--loop-file=inf", "--volume=60", "--ao=pipewire", "--vo=wlshm", "av://lavfi:sine=frequency=1000")
+until("mpv", lambda: app("mpv") and app("mpv")["active"], 40)
+start("wine", "wine", "/tmp/FakeGame.exe", WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+until("the game", lambda: app("fakegame") and app("fakegame")["active"], 180)
+time.sleep(4)
+check("the game lands in Game without setup", app("fakegame")["channelId"] == "game")
+check("the player lands in Music", app("mpv")["channelId"] == "music")
+game = int(subprocess.check_output(["pgrep", "-f", "FakeGame.exe"], text=True).split()[-1])
+activate(game)
+
+heard(bystander, 0)
+before, loud = levels(), (tone(440), tone(1000))
+turn(-10)
+after, quiet = levels(), (tone(440), tone(1000))
+image = screenshot("popup-over-fullscreen-game")
+turn(1); turn(-1)
+image = screenshot("popup-over-fullscreen-game")
+check("game focused: 10 clicks down lower Game by 20%", abs(before["game"] - after["game"] - 0.2) < 0.011, f'{before["game"]} -> {after["game"]}')
+check("...and nothing else moved", {k: v for k, v in before.items() if k != "game"} == {k: v for k, v in after.items() if k != "game"})
+check("the game is audibly quieter", quiet[0] < loud[0] * 0.6, f"{loud[0]:.5f} -> {quiet[0]:.5f}")
+check("the music is not", abs(quiet[1] - loud[1]) < loud[1] * 0.15, f"{loud[1]:.5f} -> {quiet[1]:.5f}")
+check("the system volume keys never reached the desktop", not heard(bystander, e.KEY_VOLUMEDOWN))
+panel = image.getpixel((1920 - 24 - 186, 1080 - 24 - 110))
+check("the popup shows above the fullscreen game", max(abs(a - b) for a, b in zip(panel, (0x17, 0x18, 0x1B))) < 14, str(panel))
+time.sleep(2.5)
+check("the popup goes away", screenshot("popup-gone").getpixel((1920 - 24 - 186, 1080 - 24 - 110)) != panel)
+
+heard(passed_on, 0)
+turn(1, e.KEY_PLAYPAUSE)
+check("play/pause still works", heard(passed_on, e.KEY_PLAYPAUSE))
+
+activate(music.pid)
+before = levels()
+turn(-5)
+after = levels()
+check("player focused: the wheel moves Music", abs(before["music"] - after["music"] - 0.1) < 0.011 and before["game"] == after["game"], f"{before} -> {after}")
+
+time.sleep(2.5)
+activate(game)
+before = levels()
+turn(1, e.KEY_MUTE)
+turn(1)
+turn(1, e.KEY_MUTE)
+turn(-3)
+after = levels()
+check("pressing chooses another channel by hand", before["game"] == after["game"] and abs(before["music"] - after["music"] - 0.06) < 0.011, f"{before} -> {after}")
+
+# --- the tray menu -----------------------------------------------------------
+print("tray menu:\n  " + "\n  ".join(menu(None)))
+menu(("mpv", "SFX"))
+until("the move", lambda: app("mpv")["channelId"] == "sfx", 10)
+check("an app can be put in a channel from the tray", True)
+time.sleep(2.5)
+activate(music.pid)
+before = levels()
+turn(-5)
+after = levels()
+check("...and the wheel follows it there", abs(before["sfx"] - after["sfx"] - 0.1) < 0.011 and before["music"] == after["music"], f"{before} -> {after}")
+
+menu(("Change only that app",))
+time.sleep(2.5)
+activate(game)
+before, volume = levels(), app("fakegame")["liveVolume"]
+turn(-10)
+after, now = levels(), app("fakegame")["liveVolume"]
+screenshot("popup-app-only")
+check("app-only mode lowers just the game", before == after and abs(volume - now - 0.2) < 0.03, f"{volume} -> {now}")
+
+# --- restarts ----------------------------------------------------------------
+subprocess.run(["pkill", "-TERM", "-f", "OpenXLR.Daemon"])
+time.sleep(8)
+heard(passed_on, 0)
+turn(1)
+check("with OpenXLR gone the wheel goes back to the desktop", heard(passed_on, e.KEY_VOLUMEUP))
+start("openxlr2", "openxlr-daemon", OPENXLR_BUILD_MIXER="1")
+until("OpenXLR again", mixer, 90)
+time.sleep(12)
+activate(game)
+volume = app("fakegame")["liveVolume"]
+turn(5)
+now = app("fakegame")["liveVolume"]
+check("it reconnects by itself", now > volume, f"{volume} -> {now}")
+check("a second copy refuses to start", "already running" in subprocess.run(["noisetoggle"], capture_output=True, text=True, timeout=10).stdout)
+usage = subprocess.check_output(["ps", "-C", "noisetoggle", "-o", "cputimes=,etimes=,rss="], text=True).split()
+print(f"cpu seconds {usage[0]} of {usage[1]}, memory {int(usage[2]) // 1024} MB")
+
+for child in reversed(children):
+    child.terminate()
+print(f"\n{failures} failed")
+sys.exit(bool(failures))

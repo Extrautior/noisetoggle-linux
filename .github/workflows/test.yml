@@ -1,0 +1,29 @@
+name: test
+on: [push, workflow_dispatch]
+jobs:
+  cachyos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: cache
+          key: openxlr-0.9.10-2
+      - name: Virtual input devices
+        run: |
+          sudo modprobe uinput || { sudo apt-get update -q; sudo apt-get install -yq "linux-modules-extra-$(uname -r)"; sudo modprobe uinput; }
+          ls -l /dev/uinput
+      - name: Build and test on CachyOS
+        run: |
+          mkdir -p cache artifacts
+          docker run --rm --privileged -v /dev:/dev -v "$PWD:/src:ro" -v "$PWD/cache:/cache" -v "$PWD/artifacts:/artifacts" \
+            cachyos/cachyos:latest bash /src/ci/container.sh
+      - name: Keep cache readable
+        if: always()
+        run: sudo chown -R "$USER" cache artifacts
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results
+          path: artifacts

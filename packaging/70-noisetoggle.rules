@@ -1,0 +1,7 @@
+# The user at the screen may read volume wheels and media keys. Devices for
+# typing are excluded, so no program can read what is typed.
+ACTION=="remove", GOTO="noisetoggle_end"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEY}=="1", ENV{ID_INPUT_KEYBOARD}!="1", ENV{ID_INPUT_MOUSE}!="1", TAG+="uaccess"
+# For passing on the other media keys of a wheel. Steam ships the same rule.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+LABEL="noisetoggle_end"

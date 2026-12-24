@@ -1,0 +1,10 @@
+post_install() {
+  modprobe uinput 2>/dev/null
+  udevadm control --reload 2>/dev/null
+  udevadm trigger --subsystem-match=input --subsystem-match=misc --action=change 2>/dev/null
+  echo "NoiseToggle starts at login. Start it now from the menu, or test it with: noisetoggle --check"
+}
+
+post_upgrade() {
+  post_install
+}

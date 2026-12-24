@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=NoiseToggle
+Comment=Volume wheel for the focused app
+Exec=noisetoggle
+Icon=noisetoggle
+Categories=AudioVideo;Audio;Mixer;
