@@ -9,11 +9,7 @@ use std::time::Duration;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde_json::Value;
-use smithay_client_toolkit::reexports::calloop::        let ids: Vec<String> = channels.iter().map(|channel| channel.id.clone()).collect();
-        let selected = ids.iter().position(|id| Some(id) == self.selection.as_ref());
-        self.wheel.select(selected.unwrap_or(0));
-        let chosen = ids.get(self.wheel.selected()).cloned();
-::Sender;
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until, timeout};
 
@@ -306,11 +302,11 @@ impl Controller {
         }
 
         let (view, channels) = self.view();
-        let selected = channels.iter().position(|channel| Some(&channel.id) == self.selection.as_ref());
+        let ids: Vec<String> = channels.iter().map(|channel| channel.id.clone()).collect();
+        let selected = ids.iter().position(|id| Some(id) == self.selection.as_ref());
         self.wheel.select(selected.unwrap_or(0));
         let wanted = self.wheel.process(action, now, &settings, &view);
-        let chosen = channels.get(self.wheel.selected()).map(|channel| channel.id.clone());
-        let ids: Vec<String> = channels.iter().map(|channel| channel.id.clone()).collect();
+        let chosen = ids.get(self.wheel.selected()).cloned();
         self.selection = chosen.clone();
         self.target = chosen.map(Target::Channel);
         let mix = self.mix();
