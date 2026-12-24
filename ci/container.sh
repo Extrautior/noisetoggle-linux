@@ -1,6 +1,7 @@
 #!/bin/bash
 # Stages of the CachyOS test, each run as root in its own container:
-#   app      build, lint, unit-test and package NoiseToggle
+#   lint     lint and unit-test NoiseToggle
+#   package  build its package
 #   openxlr  build the OpenXLR package from the AUR
 #   desktop  install both as a user would and run the end-to-end test
 set -euo pipefail
@@ -12,7 +13,18 @@ user() {
   chown -R tester "$@"
 }
 case "$1" in
-app)
+lint)
+  packages base-devel git rust sudo
+  user /cache
+  cp -r /src /home/tester/noisetoggle && chown -R tester /home/tester/noisetoggle
+  sudo -u tester bash -euc '
+    cd ~/noisetoggle
+    export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
+    cargo clippy --all-targets -- -D warnings & lint=$!
+    CARGO_TARGET_DIR=/cache/target-test cargo test
+    wait $lint'
+  ;;
+package)
   packages base-devel git rust sudo pipewire dbus fontconfig hicolor-icon-theme ttf-dejavu noto-fonts
   user /artifacts /cache
   cp -r /src /home/tester/noisetoggle && chown -R tester /home/tester/noisetoggle
@@ -21,9 +33,9 @@ app)
     export CARGO_HOME=/cache/cargo
     [ -f Cargo.lock ] || cargo generate-lockfile
     cp Cargo.lock /artifacts/
-    cargo clippy --all-targets -- -D warnings
-    # OpenXLR is needed to run the program, not to build it.
-    PKGDEST=/artifacts makepkg -d --noconfirm'
+    # OpenXLR is needed to run the program, not to build it. The lint stage
+    # runs the unit tests.
+    PKGDEST=/artifacts makepkg -d --nocheck --noconfirm'
   cd /tmp && tar -xf /artifacts/noisetoggle-0*.pkg.tar.zst usr/bin/noisetoggle
   sudo -u tester /tmp/usr/bin/noisetoggle --preview /artifacts/popup.png
   ;;

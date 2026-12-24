@@ -9,7 +9,11 @@ use std::time::Duration;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde_json::Value;
-use smithay_client_toolkit::reexports::calloop::channel::Sender;
+use smithay_client_toolkit::reexports::calloop::        let ids: Vec<String> = channels.iter().map(|channel| channel.id.clone()).collect();
+        let selected = ids.iter().position(|id| Some(id) == self.selection.as_ref());
+        self.wheel.select(selected.unwrap_or(0));
+        let chosen = ids.get(self.wheel.selected()).cloned();
+::Sender;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until, timeout};
 
