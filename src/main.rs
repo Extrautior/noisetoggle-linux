@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ksni::TrayMethods;
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use controller::{Controller, Inputs};
 use settings::Settings;
@@ -65,13 +65,10 @@ async fn run() -> anyhow::Result<()> {
     let capture = Arc::new(AtomicBool::new(false));
 
     let hud = hud::spawn(screens_tx);
-    let mut controller = Controller::new(settings.clone(), path, commands_tx, hud, capture.clone());
+    let controller = Controller::new(settings.clone(), path, commands_tx, hud, capture.clone());
     let icon = tray::Tray { model: Default::default(), actions: tray_tx };
-    // At login the panel may start after this program.
-    match icon.assume_sni_available(true).spawn().await {
-        Ok(handle) => controller.tray = Some(handle),
-        Err(error) => eprintln!("tray: {error}"),
-    }
+    let (ready_tx, tray_ready) = unbounded_channel();
+    tokio::spawn(show_tray(tray_tx, ready_tx));
     tokio::spawn(mixer::run(mixer_tx, commands));
     let devices = settings.wheel_devices;
     tokio::spawn(async move {
@@ -88,12 +85,28 @@ async fn run() -> anyhow::Result<()> {
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        () = controller.run(Inputs { wheel, wheel_found, focus, mixer, tray, screens }) => {}
+        () = controller.run(Inputs { wheel, wheel_found, focus, mixer, tray, tray_ready, screens }) => {}
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
     }
     focus::uninstall(&connection).await;
     Ok(())
+}
+
+/// Runs beside everything else: at login the panel may be slow to start, and
+/// the wheel must not wait for it.
+async fn show_tray(actions: UnboundedSender<tray::TrayAction>, ready: UnboundedSender<ksni::Handle<tray::Tray>>) {
+    loop {
+        let icon = tray::Tray { model: Default::default(), actions: actions.clone() };
+        match icon.assume_sni_available(true).spawn().await {
+            Ok(handle) => {
+                let _ = ready.send(handle);
+                return;
+            }
+            Err(error) => eprintln!("tray: {error}. Trying again."),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 async fn check() -> anyhow::Result<()> {

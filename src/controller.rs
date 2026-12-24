@@ -34,6 +34,7 @@ pub struct Inputs {
     pub focus: UnboundedReceiver<u32>,
     pub mixer: UnboundedReceiver<MixerEvent>,
     pub tray: UnboundedReceiver<TrayAction>,
+    pub tray_ready: UnboundedReceiver<ksni::Handle<Tray>>,
     pub screens: UnboundedReceiver<Vec<String>>,
 }
 
@@ -49,7 +50,7 @@ pub struct Controller {
     pub settings_path: PathBuf,
     pub commands: UnboundedSender<Value>,
     pub hud: Sender<HudCommand>,
-    pub tray: Option<ksni::Handle<Tray>>,
+    tray: Option<ksni::Handle<Tray>>,
     /// Tells the wheel reader whether to take the wheel or pass it on.
     pub capture: Arc<AtomicBool>,
     state: MixerState,
@@ -127,6 +128,10 @@ impl Controller {
                     if !self.wheels.contains(&name) {
                         self.wheels.push(name);
                     }
+                }
+                Some(tray) = inputs.tray_ready.recv() => {
+                    self.tray = Some(tray);
+                    self.shown = TrayModel::default();
                 }
                 Some(screens) = inputs.screens.recv() => self.screens = screens,
                 Some(action) = inputs.tray.recv() => {

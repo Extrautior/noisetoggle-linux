@@ -30,7 +30,7 @@ package)
   cp -r /src /home/tester/noisetoggle && chown -R tester /home/tester/noisetoggle
   sudo -u tester bash -euc '
     cd ~/noisetoggle
-    export CARGO_HOME=/cache/cargo
+    export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
     [ -f Cargo.lock ] || cargo generate-lockfile
     cp Cargo.lock /artifacts/
     # OpenXLR is needed to run the program, not to build it. The lint stage

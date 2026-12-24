@@ -19,9 +19,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: { path: cache, key: "package-${{ github.sha }}", restore-keys: package- }
       - run: mkdir -p cache artifacts && $RUN package
       - if: always()
-        run: sudo chown -R "$USER" artifacts
+        run: sudo chown -R "$USER" cache artifacts
       - uses: actions/upload-artifact@v4
         with: { name: package, path: artifacts }
 

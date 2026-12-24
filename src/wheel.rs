@@ -73,10 +73,6 @@ impl Default for WheelState {
 }
 
 impl WheelState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn for_foreground_follow(enabled: bool) -> Self {
         Self {
             adjusting: enabled,

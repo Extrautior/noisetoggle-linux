@@ -11,19 +11,20 @@ options=('!debug')
 install=packaging/noisetoggle.install
 
 # Built from this checkout: run "makepkg -si" in the repository.
+_target="${CARGO_TARGET_DIR:-$startdir/target}"
 build() {
   cd "$startdir"
-  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked
+  CARGO_TARGET_DIR="$_target" cargo build --release --locked
 }
 
 check() {
   cd "$startdir"
-  CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked
+  CARGO_TARGET_DIR="$_target" cargo test --release --locked
 }
 
 package() {
   cd "$startdir"
-  install -Dm755 "$srcdir/target/release/noisetoggle" "$pkgdir/usr/bin/noisetoggle"
+  install -Dm755 "$_target/release/noisetoggle" "$pkgdir/usr/bin/noisetoggle"
   install -Dm644 packaging/70-noisetoggle.rules "$pkgdir/usr/lib/udev/rules.d/70-noisetoggle.rules"
   install -Dm644 packaging/noisetoggle.desktop "$pkgdir/usr/share/applications/noisetoggle.desktop"
   install -Dm644 packaging/noisetoggle.desktop "$pkgdir/etc/xdg/autostart/noisetoggle.desktop"

@@ -27,6 +27,9 @@ def until(what, probe, seconds=30):
         except Exception as error:
             value = error
         time.sleep(0.3)
+    for log in sorted(glob.glob(f"{OUT}/*.log")):
+        print(f"--- {log}\n" + "".join(open(log, errors="replace").readlines()[-25:]))
+    subprocess.run(["busctl", "--user", "list", "--no-pager"])
     raise SystemExit(f"FAIL  timed out: {what} (last: {value!r})")
 
 
@@ -150,6 +153,7 @@ def heard(device, key):
 # --- NoiseToggle first, as at login, then OpenXLR ----------------------------
 start("noisetoggle", "noisetoggle")
 time.sleep(5)
+start("watcher", "python", "/src/ci/watcher.py")
 subprocess.run("sudo chmod 666 /dev/input/event*", shell=True)
 passed_on = until("pass-through device", lambda: next((d for d in map(evdev.InputDevice, evdev.list_devices()) if d.name == "NoiseToggle media keys"), None))
 time.sleep(3)
