@@ -1,5 +1,5 @@
 """End-to-end test: real KWin, PipeWire and OpenXLR, a Wine game and a virtual HS80 wheel."""
-import glob, json, os, re, select, subprocess, sys, tempfile, time
+import contextlib, glob, json, os, re, select, subprocess, sys, tempfile, time, traceback
 import dbus, evdev, numpy as np
 from evdev import ecodes as e
 from PIL import Image
@@ -66,6 +66,17 @@ def tone(hertz):
     return float(spectrum[at - 3 : at + 4].max()) / len(data)
 
 
+@contextlib.contextmanager
+def section(name):
+    global failures
+    try:
+        yield
+    except (Exception, SystemExit):
+        failures += 1
+        print(f"FAIL  {name} broke off")
+        traceback.print_exc(file=sys.stdout)
+
+
 bus = dbus.SessionBus()
 
 
@@ -73,9 +84,9 @@ def activate(pid):
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as file:
         file.write(f"workspace.windowList().forEach(w => {{ if (w.pid == {pid} && w.normalWindow) workspace.activeWindow = w; }});")
     os.chmod(file.name, 0o644)
-    scripting = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting"), "org.kde.kwin.Scripting")
-    number = scripting.loadScript(file.name, f"test{time.time()}")
-    dbus.Interface(bus.get_object("org.kde.KWin", f"/Scripting/Script{number}"), "org.kde.kwin.Script").run()
+    scripting = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting", introspect=False), "org.kde.kwin.Scripting")
+    number = scripting.loadScript(file.name, f"test{time.time()}", signature="ss")
+    dbus.Interface(bus.get_object("org.kde.KWin", f"/Scripting/Script{number}", introspect=False), "org.kde.kwin.Script").run()
     time.sleep(1)
 
 
@@ -176,83 +187,92 @@ check("the player lands in Music", app("mpv")["channelId"] == "music")
 game = int(subprocess.check_output(["pgrep", "-f", "FakeGame.exe"], text=True).split()[-1])
 activate(game)
 
-heard(bystander, 0)
-before, loud = levels(), (tone(440), tone(1000))
-turn(-10)
-after, quiet = levels(), (tone(440), tone(1000))
-image = screenshot("popup-over-fullscreen-game")
-turn(1); turn(-1)
-image = screenshot("popup-over-fullscreen-game")
-check("game focused: 10 clicks down lower Game by 20%", abs(before["game"] - after["game"] - 0.2) < 0.011, f'{before["game"]} -> {after["game"]}')
-check("...and nothing else moved", {k: v for k, v in before.items() if k != "game"} == {k: v for k, v in after.items() if k != "game"})
-check("the game is audibly quieter", quiet[0] < loud[0] * 0.6, f"{loud[0]:.5f} -> {quiet[0]:.5f}")
-check("the music is not", abs(quiet[1] - loud[1]) < loud[1] * 0.15, f"{loud[1]:.5f} -> {quiet[1]:.5f}")
-check("the system volume keys never reached the desktop", not heard(bystander, e.KEY_VOLUMEDOWN))
-panel = image.getpixel((1920 - 24 - 186, 1080 - 24 - 110))
-check("the popup shows above the fullscreen game", max(abs(a - b) for a, b in zip(panel, (0x17, 0x18, 0x1B))) < 14, str(panel))
-time.sleep(2.5)
-check("the popup goes away", screenshot("popup-gone").getpixel((1920 - 24 - 186, 1080 - 24 - 110)) != panel)
+with section("focused game"):
+    heard(bystander, 0)
+    before, loud = levels(), (tone(440), tone(1000))
+    turn(-10)
+    after, quiet = levels(), (tone(440), tone(1000))
+    image = screenshot("popup-over-fullscreen-game")
+    turn(1); turn(-1)
+    image = screenshot("popup-over-fullscreen-game")
+    check("game focused: 10 clicks down lower Game by 20%", abs(before["game"] - after["game"] - 0.2) < 0.011, f'{before["game"]} -> {after["game"]}')
+    check("...and nothing else moved", {k: v for k, v in before.items() if k != "game"} == {k: v for k, v in after.items() if k != "game"})
+    check("the game is audibly quieter", quiet[0] < loud[0] * 0.6, f"{loud[0]:.5f} -> {quiet[0]:.5f}")
+    check("the music is not", abs(quiet[1] - loud[1]) < loud[1] * 0.15, f"{loud[1]:.5f} -> {quiet[1]:.5f}")
+    check("the system volume keys never reached the desktop", not heard(bystander, e.KEY_VOLUMEDOWN))
+    panel = image.getpixel((1920 - 24 - 186, 1080 - 24 - 110))
+    check("the popup shows above the fullscreen game", max(abs(a - b) for a, b in zip(panel, (0x17, 0x18, 0x1B))) < 14, str(panel))
+    time.sleep(2.5)
+    check("the popup goes away", screenshot("popup-gone").getpixel((1920 - 24 - 186, 1080 - 24 - 110)) != panel)
 
-heard(passed_on, 0)
-turn(1, e.KEY_PLAYPAUSE)
-check("play/pause still works", heard(passed_on, e.KEY_PLAYPAUSE))
 
-activate(music.pid)
-before = levels()
-turn(-5)
-after = levels()
-check("player focused: the wheel moves Music", abs(before["music"] - after["music"] - 0.1) < 0.011 and before["game"] == after["game"], f"{before} -> {after}")
+with section("media keys"):
+    heard(passed_on, 0)
+    turn(1, e.KEY_PLAYPAUSE)
+    check("play/pause still works", heard(passed_on, e.KEY_PLAYPAUSE))
 
-time.sleep(2.5)
-activate(game)
-before = levels()
-turn(1, e.KEY_MUTE)
-turn(1)
-turn(1, e.KEY_MUTE)
-turn(-3)
-after = levels()
-check("pressing chooses another channel by hand", before["game"] == after["game"] and abs(before["music"] - after["music"] - 0.06) < 0.011, f"{before} -> {after}")
+with section("focused player"):
+    activate(music.pid)
+    before = levels()
+    turn(-5)
+    after = levels()
+    check("player focused: the wheel moves Music", abs(before["music"] - after["music"] - 0.1) < 0.011 and before["game"] == after["game"], f"{before} -> {after}")
+
+with section("choosing by hand"):
+    time.sleep(2.5)
+    activate(game)
+    before = levels()
+    turn(1, e.KEY_MUTE)
+    turn(1)
+    turn(1, e.KEY_MUTE)
+    turn(-3)
+    after = levels()
+    check("pressing chooses another channel by hand", before["game"] == after["game"] and abs(before["music"] - after["music"] - 0.06) < 0.011, f"{before} -> {after}")
 
 # --- the tray menu -----------------------------------------------------------
-print("tray menu:\n  " + "\n  ".join(menu(None)))
-menu(("mpv", "SFX"))
-until("the move", lambda: app("mpv")["channelId"] == "sfx", 10)
-check("an app can be put in a channel from the tray", True)
-time.sleep(2.5)
-activate(music.pid)
-before = levels()
-turn(-5)
-after = levels()
-check("...and the wheel follows it there", abs(before["sfx"] - after["sfx"] - 0.1) < 0.011 and before["music"] == after["music"], f"{before} -> {after}")
+with section("tray menu"):
+    print("tray menu:\n  " + "\n  ".join(menu(None)))
+    menu(("mpv", "SFX"))
+    until("the move", lambda: app("mpv")["channelId"] == "sfx", 10)
+    check("an app can be put in a channel from the tray", True)
+    time.sleep(2.5)
+    activate(music.pid)
+    before = levels()
+    turn(-5)
+    after = levels()
+    check("...and the wheel follows it there", abs(before["sfx"] - after["sfx"] - 0.1) < 0.011 and before["music"] == after["music"], f"{before} -> {after}")
 
-menu(("Change only that app",))
-time.sleep(2.5)
-activate(game)
-before, volume = levels(), app("fakegame")["liveVolume"]
-turn(-10)
-after, now = levels(), app("fakegame")["liveVolume"]
-screenshot("popup-app-only")
-check("app-only mode lowers just the game", before == after and abs(volume - now - 0.2) < 0.03, f"{volume} -> {now}")
+with section("app only"):
+    menu(("Change only that app",))
+    time.sleep(2.5)
+    activate(game)
+    before, volume = levels(), app("fakegame")["liveVolume"]
+    turn(-10)
+    after, now = levels(), app("fakegame")["liveVolume"]
+    screenshot("popup-app-only")
+    check("app-only mode lowers just the game", before == after and abs(volume - now - 0.2) < 0.03, f"{volume} -> {now}")
 
 # --- restarts ----------------------------------------------------------------
-subprocess.run(["pkill", "-TERM", "-f", "OpenXLR.Daemon"])
-time.sleep(8)
-heard(passed_on, 0)
-turn(1)
-check("with OpenXLR gone the wheel goes back to the desktop", heard(passed_on, e.KEY_VOLUMEUP))
-start("openxlr2", "openxlr-daemon", OPENXLR_BUILD_MIXER="1")
-until("OpenXLR again", mixer, 90)
-time.sleep(12)
-activate(game)
-volume = app("fakegame")["liveVolume"]
-turn(5)
-now = app("fakegame")["liveVolume"]
-check("it reconnects by itself", now > volume, f"{volume} -> {now}")
-check("a second copy refuses to start", "already running" in subprocess.run(["noisetoggle"], capture_output=True, text=True, timeout=10).stdout)
-usage = subprocess.check_output(["ps", "-C", "noisetoggle", "-o", "cputimes=,etimes=,rss="], text=True).split()
-print(f"cpu seconds {usage[0]} of {usage[1]}, memory {int(usage[2]) // 1024} MB")
+with section("restarts"):
+    subprocess.run(["pkill", "-TERM", "-f", "OpenXLR.Daemon"])
+    time.sleep(8)
+    heard(passed_on, 0)
+    turn(1)
+    check("with OpenXLR gone the wheel goes back to the desktop", heard(passed_on, e.KEY_VOLUMEUP))
+    start("openxlr2", "openxlr-daemon", OPENXLR_BUILD_MIXER="1")
+    until("OpenXLR again", mixer, 90)
+    time.sleep(12)
+    activate(game)
+    volume = app("fakegame")["liveVolume"]
+    turn(5)
+    now = app("fakegame")["liveVolume"]
+    check("it reconnects by itself", now > volume, f"{volume} -> {now}")
+    check("a second copy refuses to start", "already running" in subprocess.run(["noisetoggle"], capture_output=True, text=True, timeout=10).stdout)
+    usage = subprocess.check_output(["ps", "-C", "noisetoggle", "-o", "cputimes=,etimes=,rss="], text=True).split()
+    print(f"cpu seconds {usage[0]} of {usage[1]}, memory {int(usage[2]) // 1024} MB")
 
 for child in reversed(children):
     child.terminate()
+print("--- noisetoggle.log\n" + open(f"{OUT}/noisetoggle.log").read())
 print(f"\n{failures} failed")
 sys.exit(bool(failures))
