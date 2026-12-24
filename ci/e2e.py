@@ -126,7 +126,8 @@ wheel = evdev.UInput({e.EV_KEY: [e.KEY_VOLUMEUP, e.KEY_VOLUMEDOWN, e.KEY_MUTE, e
                      name="Corsair CORSAIR HS80 MAX WIRELESS Gaming Headset Consumer Control", vendor=0x1B1C, product=0x2A0F)
 time.sleep(1)
 subprocess.run("sudo chmod 666 /dev/input/event*", shell=True)
-bystander = evdev.InputDevice(wheel.device.path)
+named = [p for p in glob.glob("/sys/class/input/event*") if "HS80" in open(p + "/device/name").read()]
+bystander = evdev.InputDevice("/dev/input/" + os.path.basename(named[0]))
 
 
 def turn(ticks, key=None):
