@@ -169,7 +169,7 @@ for line in until("XWayland", lambda: [l for l in open(f"{RUN}/session-env").rea
         os.environ.update([line.split("=", 1)])
 subprocess.run("env | grep -E 'DISPLAY|XAUTH'; ls -l /tmp/.X11-unix; xdpyinfo | head -5", shell=True)
 start("pipewire", "pipewire")
-until("the PipeWire socket", lambda: os.path.exists(f"{RUN}/pipewire-0"))
+until("the PipeWire server", lambda: subprocess.run(["pw-cli", "info", "0"], capture_output=True, timeout=5).returncode == 0)
 start("wireplumber", "wireplumber")
 start("pipewire-pulse", "pipewire-pulse")
 until("PipeWire", lambda: subprocess.run(["pactl", "info"], capture_output=True).returncode == 0)
