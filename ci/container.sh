@@ -60,7 +60,7 @@ desktop)
   user /artifacts
   quiet pacman -U --noconfirm /cache/openxlr-*.pkg.tar.zst /artifacts/noisetoggle-0*.pkg.tar.zst
   udevadm verify /usr/lib/udev/rules.d/70-noisetoggle.rules
-  chmod 666 /dev/uinput
+  chmod 666 /dev/uinput; chmod 666 /dev/dri/* || true
   runtime=/run/user/$(id -u tester)
   install -d -m700 -o tester "$runtime"
   sudo -u tester env XDG_RUNTIME_DIR="$runtime" HOME=/home/tester dbus-run-session -- python -u /src/ci/e2e.py

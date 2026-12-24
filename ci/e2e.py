@@ -83,6 +83,7 @@ bus = dbus.SessionBus()
 
 def activate(pid):
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as file:
+        file.write("workspace.windowList().forEach(w => console.warn(`WINDOW ${w.pid} ${w.resourceClass} ${w.caption} normal=${w.normalWindow} active=${w.active}`));")
         file.write(f"workspace.windowList().forEach(w => {{ if (w.pid == {pid} && w.normalWindow) workspace.activeWindow = w; }});")
     os.chmod(file.name, 0o644)
     scripting = dbus.Interface(bus.get_object("org.kde.KWin", "/Scripting", introspect=False), "org.kde.kwin.Scripting")
@@ -136,7 +137,8 @@ def menu(item):
 # --- the desktop and audio system -------------------------------------------
 def desktop(log):
     process = start(log, "kwin_wayland", "--virtual", "--width", "1920", "--height", "1080", "--xwayland", "--no-lockscreen",
-                    "--socket", "wayland-t", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1", QT_FORCE_STDERR_LOGGING="1")
+                    "--socket", "wayland-t", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1", QT_FORCE_STDERR_LOGGING="1",
+                    QT_LOGGING_RULES="kwin_scripting.debug=true;js.debug=true")
     until("KWin", lambda: os.path.exists(f"{RUN}/wayland-t") and bus.name_has_owner("org.kde.KWin"))
     time.sleep(2)
     return process
@@ -209,13 +211,16 @@ time.sleep(6)
 subprocess.check_call(["x86_64-w64-mingw32-gcc", "/src/ci/fakegame.c", "-o", "/tmp/FakeGame.exe", "-mwindows", "-lwinmm", "-lgdi32"])
 music = start("mpv", "mpv", "--force-window", "--loop-file=inf", "--volume=60", "--ao=pipewire", "--vo=wlshm", "av://lavfi:sine=frequency=1000")
 until("mpv", lambda: app("mpv") and app("mpv")["active"], 40)
-start("wine", "wine", "/tmp/FakeGame.exe", WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+start("wine", "wine", "/tmp/FakeGame.exe", WINEDEBUG="fixme-all", WINEDLLOVERRIDES="mscoree,mshtml=")
 until("the game", lambda: app("fakegame") and app("fakegame")["active"], 180)
 time.sleep(4)
 check("the game lands in Game without setup", app("fakegame")["channelId"] == "game")
 check("the player lands in Music", app("mpv")["channelId"] == "music")
 game = int(subprocess.check_output(["pgrep", "-f", "FakeGame.exe"], text=True).split()[-1])
+print("game processes:\n" + subprocess.check_output("pgrep -af -i fakegame; echo DISPLAY=$DISPLAY; ls -l /tmp/.X11-unix", shell=True, text=True))
 activate(game)
+subprocess.run("pactl list sink-inputs | grep -E 'Sink Input|Sink:|Corked|Mute|Volume:|process.id|process.binary|node.name'; pw-link -l | grep -iA3 fakegame", shell=True)
+print("".join(l for name in glob.glob(f"{OUT}/kwin*.log") for l in open(name, errors="replace") if "WINDOW" in l))
 
 with section("focused game"):
     heard(bystander, 0)
