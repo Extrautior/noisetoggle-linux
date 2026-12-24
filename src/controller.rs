@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SendError;
 use std::time::Duration;
 
 use rust_decimal::Decimal;
@@ -14,7 +15,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::apps::{self, Stream};
-use crate::hud::HudCommand;
+use crate::hud::{self, HudCommand};
 use crate::hud::paint::HudModel;
 use crate::mixer::{self, App, Channel, MixerEvent, MixerState};
 use crate::settings::Settings;
@@ -26,6 +27,8 @@ const CHANNEL_SINK: &str = "OpenXLR_ch_";
 /// The mixer reports a level back a moment after it was set. Until then an
 /// older report must not pull the wheel back.
 const SETTLE: Duration = Duration::from_millis(600);
+/// Time between attempts to bring back a popup lost to a desktop restart.
+const HUD_RETRY: Duration = Duration::from_secs(3);
 const STREAMS_FRESH: Duration = Duration::from_millis(1_500);
 
 pub struct Inputs {
@@ -50,6 +53,9 @@ pub struct Controller {
     pub settings_path: PathBuf,
     pub commands: UnboundedSender<Value>,
     pub hud: Sender<HudCommand>,
+    /// Where the popup reports the screens.
+    screens_found: UnboundedSender<Vec<String>>,
+    hud_started: Instant,
     tray: Option<ksni::Handle<Tray>>,
     /// Tells the wheel reader whether to take the wheel or pass it on.
     pub capture: Arc<AtomicBool>,
@@ -77,7 +83,7 @@ impl Controller {
         settings: Settings,
         settings_path: PathBuf,
         commands: UnboundedSender<Value>,
-        hud: Sender<HudCommand>,
+        screens_found: UnboundedSender<Vec<String>>,
         capture: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -85,7 +91,9 @@ impl Controller {
             settings,
             settings_path,
             commands,
-            hud,
+            hud: hud::spawn(screens_found.clone()),
+            screens_found,
+            hud_started: Instant::now(),
             tray: None,
             capture,
             state: MixerState::default(),
@@ -333,16 +341,23 @@ impl Controller {
     }
 
     /// Redraws the popup if it is up.
-    fn render(&self, status: &str) {
+    fn render(&mut self, status: &str) {
         if self.hide_at.is_none() || !self.settings.show_hud {
             return;
         }
-        let model = self.model(status);
-        let _ = self.hud.send(HudCommand::Show {
-            model,
+        let show = HudCommand::Show {
+            model: self.model(status),
             opacity: self.settings.hud_opacity,
             output: self.settings.hud_output.clone(),
-        });
+        };
+        // The popup ends with the desktop's window manager, which may be back.
+        if let Err(SendError(show)) = self.hud.send(show)
+            && self.hud_started.elapsed() > HUD_RETRY
+        {
+            self.hud = hud::spawn(self.screens_found.clone());
+            self.hud_started = Instant::now();
+            let _ = self.hud.send(show);
+        }
     }
 
     fn model(&self, status: &str) -> HudModel {
@@ -464,14 +479,14 @@ fn store(state: &mut MixerState, target: &Target, mix: &str, level: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smithay_client_toolkit::reexports::calloop::channel;
     use tokio::sync::mpsc::unbounded_channel;
 
-    fn controller() -> (Controller, UnboundedReceiver<Value>, channel::Channel<HudCommand>) {
+    fn controller() -> (Controller, UnboundedReceiver<Value>) {
         let (commands, sent) = unbounded_channel();
-        let (hud, popup) = channel::channel();
+        let (screens, _) = unbounded_channel();
+        let settings = Settings { show_hud: false, ..Default::default() };
         let mut controller =
-            Controller::new(Settings::default(), PathBuf::new(), commands, hud, Arc::default());
+            Controller::new(settings, PathBuf::new(), commands, screens, Arc::default());
         let channel = |id: &str, level| Channel {
             id: id.into(),
             name: id.into(),
@@ -491,12 +506,12 @@ mod tests {
         controller.streams_read = Some(Instant::now());
         // Music is loud, the game is silent.
         controller.mixer_event(MixerEvent::Meters(HashMap::from([("music".to_owned(), 0.9)])));
-        (controller, sent, popup)
+        (controller, sent)
     }
 
     #[tokio::test]
     async fn the_focused_game_wins_over_louder_music() {
-        let (mut controller, mut sent, _popup) = controller();
+        let (mut controller, mut sent) = controller();
         controller.focused = 4242;
         controller.turn(WheelAction::CounterClockwise).await;
         assert_eq!(sent.try_recv().unwrap(), mixer::set_level("game", "monitor", 0.48));
@@ -504,14 +519,14 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_match_the_loudest_channel_is_used() {
-        let (mut controller, mut sent, _popup) = controller();
+        let (mut controller, mut sent) = controller();
         controller.turn(WheelAction::Clockwise).await;
         assert_eq!(sent.try_recv().unwrap(), mixer::set_level("music", "monitor", 0.82));
     }
 
     #[tokio::test]
     async fn app_only_mode_leaves_the_channel_alone() {
-        let (mut controller, mut sent, _popup) = controller();
+        let (mut controller, mut sent) = controller();
         controller.settings.focused_app_only = true;
         controller.focused = 4242;
         controller.turn(WheelAction::CounterClockwise).await;
@@ -521,7 +536,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_older_report_does_not_undo_a_fresh_turn() {
-        let (mut controller, _sent, _popup) = controller();
+        let (mut controller, _sent) = controller();
         controller.focused = 4242;
         let stale = controller.state.clone();
         controller.turn(WheelAction::CounterClockwise).await;

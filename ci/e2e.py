@@ -2,10 +2,11 @@
 import contextlib, glob, json, os, re, select, subprocess, sys, tempfile, time, traceback
 import dbus, evdev, numpy as np
 from evdev import ecodes as e
-from PIL import Image
+from PIL import ImageGrab
 
 RUN = os.environ["XDG_RUNTIME_DIR"]
 OUT = "/artifacts"
+MONITOR = ":99"
 children = []
 failures = 0
 
@@ -91,13 +92,7 @@ def activate(pid):
 
 
 def screenshot(name):
-    read, write = os.pipe()
-    shot = dbus.Interface(bus.get_object("org.kde.KWin", "/org/kde/KWin/ScreenShot2"), "org.kde.KWin.ScreenShot2")
-    info = shot.CaptureWorkspace(dbus.Dictionary({}, signature="sv"), dbus.types.UnixFd(write))
-    os.close(write)
-    with os.fdopen(read, "rb") as pipe:
-        raw = pipe.read()
-    image = Image.frombuffer("RGBA", (int(info["width"]), int(info["height"])), raw, "raw", "BGRA", int(info["stride"]), 1).convert("RGB")
+    image = ImageGrab.grab(xdisplay=MONITOR).convert("RGB")
     image.save(f"{OUT}/{name}.png")
     return image
 
@@ -121,11 +116,21 @@ def menu(item):
 
 
 # --- the desktop and audio system -------------------------------------------
-start("kwin", "kwin_wayland", "--virtual", "--width", "1920", "--height", "1080", "--xwayland", "--no-lockscreen",
-      "--socket", "wayland-t", KWIN_SCREENSHOT_NO_PERMISSION_CHECKS="1")
-until("KWin", lambda: os.path.exists(f"{RUN}/wayland-t") and bus.name_has_owner("org.kde.KWin"))
+# KWin draws into a virtual monitor, where pictures can be taken from outside.
+start("monitor", "Xvfb", MONITOR, "-screen", "0", "1920x1080x24", "-nolisten", "tcp")
+until("the monitor", lambda: os.path.exists("/tmp/.X11-unix/X99"))
+
+
+def desktop(log):
+    process = start(log, "kwin_wayland", "--x11-display", MONITOR, "--width", "1920", "--height", "1080", "--xwayland",
+                    "--no-lockscreen", "--socket", "wayland-t")
+    until("KWin", lambda: os.path.exists(f"{RUN}/wayland-t") and bus.name_has_owner("org.kde.KWin"))
+    return process
+
+
+kwin = desktop("kwin")
 os.environ["WAYLAND_DISPLAY"] = "wayland-t"
-os.environ["DISPLAY"] = until("XWayland", lambda: (glob.glob("/tmp/.X11-unix/X*") or [""])[0].replace("/tmp/.X11-unix/X", ":"))
+os.environ["DISPLAY"] = until("XWayland", lambda: [x for x in glob.glob("/tmp/.X11-unix/X*") if x != "/tmp/.X11-unix/X99"][0].replace("/tmp/.X11-unix/X", ":"))
 xauth = glob.glob(f"{RUN}/xauth_*")
 if xauth:
     os.environ["XAUTHORITY"] = xauth[0]
@@ -252,6 +257,8 @@ with section("app only"):
     screenshot("popup-app-only")
     check("app-only mode lowers just the game", before == after and abs(volume - now - 0.2) < 0.03, f"{volume} -> {now}")
 
+check("KWin ran all the way through", kwin.poll() is None)
+
 # --- restarts ----------------------------------------------------------------
 with section("restarts"):
     subprocess.run(["pkill", "-TERM", "-f", "OpenXLR.Daemon"])
@@ -270,6 +277,17 @@ with section("restarts"):
     check("a second copy refuses to start", "already running" in subprocess.run(["noisetoggle"], capture_output=True, text=True, timeout=10).stdout)
     usage = subprocess.check_output(["ps", "-C", "noisetoggle", "-o", "cputimes=,etimes=,rss="], text=True).split()
     print(f"cpu seconds {usage[0]} of {usage[1]}, memory {int(usage[2]) // 1024} MB")
+
+with section("desktop restart"):
+    kwin.kill()
+    kwin.wait()
+    time.sleep(2)
+    subprocess.run("rm -f " + RUN + "/wayland-t*", shell=True)
+    desktop("kwin2")
+    time.sleep(4)
+    turn(1)
+    panel = screenshot("popup-after-desktop-restart").getpixel((1920 - 24 - 186, 1080 - 24 - 110))
+    check("the popup returns after a desktop restart", max(abs(a - b) for a, b in zip(panel, (0x17, 0x18, 0x1B))) < 14, str(panel))
 
 for child in reversed(children):
     child.terminate()

@@ -47,7 +47,7 @@ openxlr)
 desktop)
   packages sudo pipewire pipewire-pulse pipewire-audio wireplumber libpulse dbus kwin xorg-xwayland mesa \
     vulkan-swrast wine mingw-w64-gcc mpv ttf-dejavu noto-fonts procps-ng \
-    python-evdev python-dbus python-gobject python-numpy python-pillow
+    xorg-server-xvfb python-evdev python-dbus python-gobject python-numpy python-pillow
   user /artifacts
   quiet pacman -U --noconfirm /cache/openxlr-*.pkg.tar.zst /artifacts/noisetoggle-0*.pkg.tar.zst
   udevadm verify /usr/lib/udev/rules.d/70-noisetoggle.rules

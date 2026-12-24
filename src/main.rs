@@ -64,8 +64,7 @@ async fn run() -> anyhow::Result<()> {
     let (commands_tx, commands) = unbounded_channel();
     let capture = Arc::new(AtomicBool::new(false));
 
-    let hud = hud::spawn(screens_tx);
-    let controller = Controller::new(settings.clone(), path, commands_tx, hud, capture.clone());
+    let controller = Controller::new(settings.clone(), path, commands_tx, screens_tx, capture.clone());
     let (ready_tx, tray_ready) = unbounded_channel();
     tokio::spawn(show_tray(tray_tx, ready_tx));
     tokio::spawn(mixer::run(mixer_tx, commands));
